@@ -1,10 +1,14 @@
 {
   "dependencies": {
+    "@langchain/core": "^1.4.1",
+    "@langchain/deepseek": "^1.1.25",
     "@mcp-use/agent": "^2.0.25",
     "@mcp-use/client": "^2.4.5",
     "@modelcontextprotocol/client": "^2.4.0",
     "@modelcontextprotocol/server": "^2.4.0",
-    "mcp-use": "^2.12.2"
+    "langchain": "^1.6.6",
+    "mcp-use": "^2.12.2",
+    "pg": "^8.23.1"
   },
   "name": "agent-harness-lab",
   "version": "0.1.0",
@@ -16,6 +20,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.0.5"
