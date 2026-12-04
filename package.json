@@ -16,7 +16,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "db:migrate": "tsx apps/runtime/src/db/migrate.ts up"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
