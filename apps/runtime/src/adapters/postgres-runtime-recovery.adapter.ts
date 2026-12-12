@@ -13,10 +13,6 @@ import {
     assertValidFencingToken
 } from '../domain/task-lease.js';
 
-import type {
-    DatabaseExecutor
-} from '../db/database-executor.js';
-
 import {
     TransactionManager
 } from '../db/transaction-manager.js';
@@ -41,7 +37,24 @@ interface LeaseGuardRow extends QueryResultRow {
 
 
 // =====================================================
-// 2. Input Validation
+// 2. Recovery Lease Error
+// =====================================================
+
+class LeaseLostDuringRecoveryError extends Error {
+
+    constructor() {
+
+        super(
+            'Runtime Lease 在 Recovery 提交前已经失效'
+        );
+
+        this.name = 'LeaseLostDuringRecoveryError';
+    }
+}
+
+
+// =====================================================
+// 3. Input Validation
 // =====================================================
 
 function requireNonEmptyString(
@@ -53,6 +66,7 @@ function requireNonEmptyString(
         typeof value !== 'string' ||
         value.trim().length === 0
     ) {
+
         throw new Error(
             `${fieldName}不能为空`
         );
@@ -63,7 +77,7 @@ function requireNonEmptyString(
 
 
 // =====================================================
-// 3. PostgreSQL Runtime Recovery Adapter
+// 4. PostgreSQL Runtime Recovery Adapter
 // =====================================================
 
 export class PgRuntimeRecoveryAdapter
@@ -79,7 +93,7 @@ implements RuntimeRecoveryPort {
 
 
     // -------------------------------------------------
-    // 3.1 Recover Task
+    // 4.1 Recover Task
     // -------------------------------------------------
 
     async recover(
@@ -90,20 +104,24 @@ implements RuntimeRecoveryPort {
             !context ||
             typeof context !== 'object'
         ) {
+
             throw new Error(
                 'RuntimeLeaseContext无效'
             );
         }
+
 
         const taskId = requireNonEmptyString(
             context.taskId,
             'taskId'
         );
 
+
         const leaseOwner = requireNonEmptyString(
             context.leaseOwner,
             'leaseOwner'
         );
+
 
         assertValidFencingToken(
             context.fencingToken
@@ -114,100 +132,174 @@ implements RuntimeRecoveryPort {
         // Step 1：开启 PostgreSQL 事务
         // =============================================
 
-        return this.transactionManager.run(
-            async db => {
+        try {
 
-                // =====================================
-                // Step 2：锁定 Task 并校验 Lease
-                // =====================================
+            return await this.transactionManager.run(
+                async db => {
 
-                const leaseResult =
-                    await db.query<LeaseGuardRow>(
-                        `
-                        SELECT
+                    // =====================================
+                    // Step 2：锁定 Task 并校验 Lease
+                    // =====================================
 
-                            (
-                                lease_owner = $2
+                    const leaseResult =
+                        await db.query<LeaseGuardRow>(
+                            `
+                            SELECT
 
-                                AND fencing_token = $3::BIGINT
+                                (
+                                    lease_owner = $2
 
-                                AND lease_expires_at >
-                                    clock_timestamp()
+                                    AND fencing_token = $3::BIGINT
 
-                            ) AS lease_is_valid
+                                    AND lease_expires_at >
+                                        clock_timestamp()
 
-                        FROM public.tasks
+                                ) AS lease_is_valid
 
-                        WHERE task_id = $1
+                            FROM public.tasks
 
-                        FOR UPDATE
-                        `,
-                        [
-                            taskId,
-                            leaseOwner,
-                            context.fencingToken
-                        ]
-                    );
+                            WHERE task_id = $1
 
-
-                const leaseRow =
-                    leaseResult.rows[0];
+                            FOR UPDATE
+                            `,
+                            [
+                                taskId,
+                                leaseOwner,
+                                context.fencingToken
+                            ]
+                        );
 
 
-                // =====================================
-                // Step 3：验证执行权
-                // =====================================
-
-                if (
-                    !leaseRow ||
-                    leaseRow.lease_is_valid !== true
-                ) {
-
-                    return null;
-                }
+                    const leaseRow =
+                        leaseResult.rows[0];
 
 
-                // =====================================
-                // Step 4：在当前事务中执行 Recovery
-                // =====================================
+                    // =====================================
+                    // Step 3：验证初始执行权
+                    // =====================================
 
-                const recovery =
-                    await this.recoveryService
-                        .recoverInTransaction(
-                            db,
+                    if (
+                        !leaseRow ||
+                        leaseRow.lease_is_valid !== true
+                    ) {
+
+                        return null;
+                    }
+
+
+                    // =====================================
+                    // Step 4：在当前事务中执行 Recovery
+                    // =====================================
+
+                    const recovery =
+                        await this.recoveryService
+                            .recoverInTransaction(
+                                db,
+                                taskId
+                            );
+
+
+                    // =====================================
+                    // Step 5：读取完整 Manifest
+                    // =====================================
+
+                    const manifestRepository =
+                        new PgTaskManifestRepository(db);
+
+                    const items =
+                        await manifestRepository.listByTask(
                             taskId
                         );
 
 
-                // =====================================
-                // Step 5：读取完整 Manifest
-                // =====================================
+                    // =====================================
+                    // Step 6：最终验证 Lease
+                    // =====================================
 
-                const manifestRepository =
-                    new PgTaskManifestRepository(db);
+                    const finalLeaseResult =
+                        await db.query<LeaseGuardRow>(
+                            `
+                            SELECT
 
-                const items =
-                    await manifestRepository.listByTask(
-                        taskId
-                    );
+                                (
+                                    lease_owner = $2
+
+                                    AND fencing_token = $3::BIGINT
+
+                                    AND lease_expires_at >
+                                        clock_timestamp()
+
+                                ) AS lease_is_valid
+
+                            FROM public.tasks
+
+                            WHERE task_id = $1
+
+                            FOR UPDATE
+                            `,
+                            [
+                                taskId,
+                                leaseOwner,
+                                context.fencingToken
+                            ]
+                        );
 
 
-                // =====================================
-                // Step 6：构建 Runtime Snapshot
-                // =====================================
+                    const finalLeaseRow =
+                        finalLeaseResult.rows[0];
 
-                return {
 
-                    task: recovery.task,
+                    // 如果 Recovery 执行期间 Lease 已失效，
+                    // 必须抛出异常，使整个事务回滚。
 
-                    checkpoint: recovery.checkpoint,
+                    if (
+                        !finalLeaseRow ||
+                        finalLeaseRow.lease_is_valid !== true
+                    ) {
 
-                    plan: recovery.plan,
+                        throw new LeaseLostDuringRecoveryError();
+                    }
 
-                    items
 
-                };
+                    // =====================================
+                    // Step 7：构建 Runtime Snapshot
+                    // =====================================
+
+                    return {
+
+                        task: recovery.task,
+
+                        checkpoint: recovery.checkpoint,
+
+                        plan: recovery.plan,
+
+                        items
+
+                    };
+
+                }
+            );
+
+        } catch (error) {
+
+            // =============================================
+            // Step 8：处理 Recovery 期间 Lease 丢失
+            // =============================================
+
+            // TransactionManager 已经先执行 ROLLBACK。
+            // 这里仅将专用异常转换为 null。
+
+            if (
+                error instanceof LeaseLostDuringRecoveryError
+            ) {
+
+                return null;
             }
-        );
+
+
+            // 其他数据库错误和业务错误继续向上抛出。
+
+            throw error;
+        }
     }
 }

@@ -23,6 +23,11 @@ import {
     CheckpointVersionExhaustedError
 } from '../errors/checkpoint.errors.js';
 
+import {
+    isValidCheckpointCompletedItems,
+    isValidCheckpointVersion,
+    MAX_CHECKPOINT_VERSION
+} from '../domain/task-checkpoint.js';
 
 // =====================================================
 // 1. Database Row
@@ -78,22 +83,47 @@ function getPostgresErrorCode(error: unknown): string | undefined {
 // 3. Database Row Mapping
 // =====================================================
 
+
 function mapCheckpointRow(
     row: CheckpointRow
 ): TaskCheckpoint {
+
+    const completedItems = row.completed_items;
 
     const checkpointVersion = Number(
         row.checkpoint_version
     );
 
+
+    // 检查 completedItems
+
     if (
-        !Number.isSafeInteger(checkpointVersion) ||
-        checkpointVersion < 1
+        !isValidCheckpointCompletedItems(
+            completedItems
+        )
     ) {
+
+        throw new Error(
+            'Invalid completed_items returned by PostgreSQL'
+        );
+    }
+
+
+    // 检查 checkpointVersion
+
+    if (
+        !isValidCheckpointVersion(
+            checkpointVersion
+        )
+    ) {
+
         throw new Error(
             'Invalid checkpoint_version returned by PostgreSQL'
         );
     }
+
+
+    // 检查 savedAt
 
     const savedAt = row.saved_at instanceof Date
         ? row.saved_at
@@ -106,11 +136,12 @@ function mapCheckpointRow(
         );
     }
 
+
     return {
 
         taskId: row.task_id,
 
-        completedItems: row.completed_items,
+        completedItems,
 
         nextItemId: row.next_item_id,
 
@@ -119,6 +150,7 @@ function mapCheckpointRow(
         savedAt: savedAt.toISOString()
     };
 }
+
 
 
 // =====================================================
@@ -275,12 +307,13 @@ export class PgCheckpointRepository
         }
 
         if (
-            !Number.isSafeInteger(input.completedItems) ||
-            input.completedItems < 0
+            !isValidCheckpointCompletedItems(
+                input.completedItems
+            )
         ) {
 
             throw new InvalidTaskCheckpointError(
-                'completedItems必须是非负安全整数'
+                'completedItems必须是0到2147483647之间的整数'
             );
         }
 
@@ -295,8 +328,9 @@ export class PgCheckpointRepository
         }
 
         if (
-            !Number.isSafeInteger(input.expectedVersion) ||
-            input.expectedVersion < 1
+            !isValidCheckpointVersion(
+                input.expectedVersion
+            )
         ) {
 
             throw new InvalidTaskCheckpointError(
@@ -360,7 +394,7 @@ export class PgCheckpointRepository
 
         if (
             current.checkpointVersion >=
-            Number.MAX_SAFE_INTEGER
+            MAX_CHECKPOINT_VERSION
         ) {
 
             throw new CheckpointVersionExhaustedError(

@@ -26,6 +26,13 @@ import {
     PgRuntimeExecutionPersistenceAdapter
 } from './postgres-runtime-execution-persistence.adapter.js';
 
+import {
+    TaskItemResultAlreadyCompletedError
+} from '../errors/result.errors.js';
+
+import {
+    CheckpointVersionExhaustedError
+} from '../errors/checkpoint.errors.js';
 
 // =====================================================
 // 1. Test Environment
@@ -977,6 +984,196 @@ describe(
                 ).toBeUndefined();
             }
         );
+
+        it('不能覆盖已经完成的Result，且必须回滚整个事务', async () => {
+
+            const taskId = 'task-result-protect-001';
+
+            await seedTask({ taskId });
+
+            await pool!.query(
+                `
+        INSERT INTO public.task_item_results (
+            task_id,
+            item_id,
+            result,
+            status
+        )
+        VALUES ($1, $2, $3, $4)
+        `,
+                [
+                    taskId,
+                    'doc-001',
+                    'Original completed result',
+                    'completed'
+                ]
+            );
+
+            await expect(
+                adapter.commitCompletedItem(
+                    createCompletedInput(taskId)
+                )
+            ).rejects.toBeInstanceOf(
+                TaskItemResultAlreadyCompletedError
+            );
+
+            // Result 没有被覆盖
+            expect(
+                await readResult(taskId, 'doc-001')
+            ).toMatchObject({
+
+                result: 'Original completed result',
+
+                status: 'completed'
+            });
+
+            // Checkpoint 没有推进
+            expect(
+                await readCheckpoint(taskId)
+            ).toMatchObject({
+
+                completed_items: 0,
+
+                next_item_id: 'doc-001',
+
+                checkpoint_version: '1'
+            });
+
+            // Task 没有被更新
+            expect(
+                await readTask(taskId)
+            ).toMatchObject({
+
+                status: 'running',
+
+                completed_items: 0,
+
+                current_item_id: 'doc-001'
+            });
+        });
+
+
+        it('失败提交不能覆盖已经完成的Result', async () => {
+
+            const taskId = 'task-result-protect-002';
+
+            await seedTask({ taskId });
+
+            await pool!.query(
+                `
+        INSERT INTO public.task_item_results (
+            task_id,
+            item_id,
+            result,
+            status
+        )
+        VALUES ($1, $2, $3, $4)
+        `,
+                [
+                    taskId,
+                    'doc-001',
+                    'Original completed result',
+                    'completed'
+                ]
+            );
+
+            await expect(
+                adapter.commitFailedItem(
+                    createFailedInput(taskId)
+                )
+            ).rejects.toBeInstanceOf(
+                TaskItemResultAlreadyCompletedError
+            );
+
+            expect(
+                await readResult(taskId, 'doc-001')
+            ).toMatchObject({
+
+                result: 'Original completed result',
+
+                status: 'completed'
+            });
+
+            expect(
+                await readTask(taskId)
+            ).toMatchObject({
+
+                status: 'running',
+
+                completed_items: 0
+            });
+        });
+
+                // -------------------------------------------------
+        // 7.11 Checkpoint Version Exhausted
+        // -------------------------------------------------
+
+        it(
+            'Checkpoint版本达到最大安全整数时不能提交结果',
+            async () => {
+
+                const taskId =
+                    'task-checkpoint-version-exhausted';
+
+                // 创建版本号已经达到最大安全整数的 Checkpoint
+                await seedTask({
+                    taskId,
+
+                    checkpointVersion:
+                        Number.MAX_SAFE_INTEGER
+                });
+
+
+                // 提交时必须抛出版本耗尽异常
+                await expect(
+                    adapter.commitCompletedItem(
+                        createCompletedInput(
+                            taskId,
+                            {
+                                expectedCheckpointVersion:
+                                    Number.MAX_SAFE_INTEGER
+                            }
+                        )
+                    )
+                ).rejects.toBeInstanceOf(
+                    CheckpointVersionExhaustedError
+                );
+
+
+                // Result 不允许产生
+                expect(
+                    await readResult(taskId, 'doc-001')
+                ).toBeUndefined();
+
+
+                // Checkpoint 必须保持原状
+                expect(
+                    await readCheckpoint(taskId)
+                ).toMatchObject({
+
+                    completed_items: 0,
+
+                    next_item_id: 'doc-001',
+
+                    checkpoint_version:
+                        String(Number.MAX_SAFE_INTEGER)
+                });
+
+
+                // Task 必须保持原状
+                expect(
+                    await readTask(taskId)
+                ).toMatchObject({
+
+                    status: 'running',
+
+                    completed_items: 0,
+
+                    current_item_id: 'doc-001'
+                });
+            }
+        );
+
 
     }
 );

@@ -1033,5 +1033,182 @@ describe(
             }
         );
 
+
+        // =============================================
+        // 8.9 Lease Lost During Recovery
+        // =============================================
+
+        it(
+            'Recovery执行期间Lease过期应该回滚整个事务',
+            async () => {
+
+                const taskId =
+                    'runtime-recovery-lease-expiry-during';
+
+
+                // -----------------------------------------
+                // Step 1：创建初始任务数据
+                // -----------------------------------------
+
+                await seedTask({
+                    taskId
+                });
+
+
+                // -----------------------------------------
+                // Step 2：将Lease设置为短期有效
+                // -----------------------------------------
+
+                await pool!.query(
+                    `
+                    UPDATE public.tasks
+
+                    SET lease_expires_at =
+                        clock_timestamp() + INTERVAL '5 seconds'
+
+                    WHERE task_id = $1
+                    `,
+                    [taskId]
+                );
+
+
+                // -----------------------------------------
+                // Step 3：确认Recovery开始前Lease有效
+                // -----------------------------------------
+
+                const initialLease =
+                    await pool!.query(
+                        `
+                        SELECT
+                            lease_expires_at >
+                                clock_timestamp()
+                                AS lease_is_valid
+
+                        FROM public.tasks
+
+                        WHERE task_id = $1
+                        `,
+                        [taskId]
+                    );
+
+
+                expect(
+                    initialLease.rows[0]?.lease_is_valid
+                ).toBe(true);
+
+
+                // -----------------------------------------
+                // Step 4：创建延迟Task更新的Trigger
+                // -----------------------------------------
+
+                // RecoveryService的执行顺序：
+                //
+                // 1. 更新Checkpoint
+                // 2. 更新Task
+                //
+                // 在Task更新时暂停5.5秒，
+                // 使原本有效的Lease自然过期。
+
+                await pool!.query(`
+                    CREATE OR REPLACE FUNCTION
+                        public.agent_harness_test_fail_task_update()
+
+                    RETURNS TRIGGER
+
+                    LANGUAGE plpgsql
+
+                    AS $$
+                    BEGIN
+
+                        IF NEW.task_id =
+                            'runtime-recovery-lease-expiry-during'
+                        THEN
+
+                            PERFORM pg_sleep(5.5);
+
+                        END IF;
+
+                        RETURN NEW;
+
+                    END;
+                    $$
+                `);
+
+
+                await pool!.query(`
+                    CREATE TRIGGER
+                        agent_harness_test_fail_task_update
+
+                    BEFORE UPDATE ON public.tasks
+
+                    FOR EACH ROW
+
+                    EXECUTE FUNCTION
+                        public.agent_harness_test_fail_task_update()
+                `);
+
+
+                // -----------------------------------------
+                // Step 5：执行Recovery
+                // -----------------------------------------
+
+                const snapshot =
+                    await adapter.recover(
+                        createLeaseContext(taskId)
+                    );
+
+
+                // Lease在Recovery期间过期，
+                // Adapter应该返回null。
+
+                expect(snapshot).toBeNull();
+
+
+                // -----------------------------------------
+                // Step 6：验证Lease确实已经过期
+                // -----------------------------------------
+
+                const finalLease =
+                    await pool!.query(
+                        `
+                        SELECT
+                            lease_expires_at <=
+                                clock_timestamp()
+                                AS lease_expired
+
+                        FROM public.tasks
+
+                        WHERE task_id = $1
+                        `,
+                        [taskId]
+                    );
+
+
+                expect(
+                    finalLease.rows[0]?.lease_expired
+                ).toBe(true);
+
+
+                // -----------------------------------------
+                // Step 7：验证事务已经回滚
+                // -----------------------------------------
+
+                // Task必须保持原始状态：
+                //
+                // status = failed
+                // completed_items = 0
+                // current_item_id = doc-001
+
+                await expectTaskAndCheckpointUnchanged(
+                    taskId,
+                    'runtime-A',
+                    7
+                );
+
+            },
+            10000
+        );
+
+
     }
 );

@@ -53,10 +53,18 @@ export interface TaskRepository {
     ): Promise<Task | null>;
 
     /**
-     * 更新任务
-     *
-     * @returns 更新成功返回 Task，不存在返回 null
-     */
+    * 更新任务
+    *
+    * 约束：
+    * 1. completedItems 不允许小于当前数据库中的完成数量。
+    * 2. 该约束必须由 Repository 原子保证。
+    * 3. 不允许仅依靠 Service 层的先查询、后更新实现。
+    *
+    * @returns 更新成功返回 Task，不存在返回 null
+    *
+    * @throws TaskProgressRegressionError
+    * 当更新后的完成数量小于当前完成数量时抛出。
+    */
     update(
         input: UpdateTaskInput
     ): Promise<Task | null>;

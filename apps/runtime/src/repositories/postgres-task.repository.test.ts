@@ -13,7 +13,8 @@ import { Pool } from 'pg';
 import { PgTaskRepository } from './postgres-task.repository.js';
 
 import {
-    TaskAlreadyExistsError
+    TaskAlreadyExistsError,
+    TaskProgressRegressionError
 } from '../errors/task.errors.js';
 
 import type {
@@ -306,6 +307,146 @@ describe('PgTaskRepository Tests', () => {
         ).rejects.toBeInstanceOf(
             TaskAlreadyExistsError
         );
+    });
+
+    it('Repository不允许降低任务完成进度', async () => {
+
+        await repository.create(
+            makeCreateInput('task-memory-001')
+        );
+
+        await repository.update({
+
+            taskId: 'task-memory-001',
+
+            status: 'running',
+
+            completedItems: 30,
+
+            currentItemId: 'doc-031'
+        });
+
+        await expect(
+            repository.update({
+
+                taskId: 'task-memory-001',
+
+                status: 'running',
+
+                completedItems: 20,
+
+                currentItemId: 'doc-021'
+            })
+        ).rejects.toBeInstanceOf(
+            TaskProgressRegressionError
+        );
+
+        const task = await repository.findById(
+            'task-memory-001'
+        );
+
+        expect(task?.completedItems).toBe(30);
+    });
+
+    it('并发更新不能导致任务进度倒退', async () => {
+
+        await repository.create(
+            makeCreateInput('task-memory-002')
+        );
+
+        const updates = await Promise.allSettled([
+
+            repository.update({
+
+                taskId: 'task-memory-002',
+
+                status: 'running',
+
+                completedItems: 1,
+
+                currentItemId: 'doc-002'
+            }),
+
+            repository.update({
+
+                taskId: 'task-memory-002',
+
+                status: 'running',
+
+                completedItems: 2,
+
+                currentItemId: 'doc-003'
+            })
+
+        ]);
+
+        const task = await repository.findById(
+            'task-memory-002'
+        );
+
+        expect(task?.completedItems).toBe(2);
+
+        expect(
+            updates.some(item => item.status === 'fulfilled')
+        ).toBe(true);
+    });
+
+    it('不允许任务完成进度倒退', async () => {
+
+        const taskId = 'task-progress-regression-001';
+
+
+        // 创建任务
+
+        await repository.create({
+
+            taskId,
+
+            currentItemId: 'doc-001'
+        });
+
+
+        // 先将进度更新到 2
+
+        await repository.update({
+
+            taskId,
+
+            status: 'running',
+
+            completedItems: 2,
+
+            currentItemId: 'doc-003'
+        });
+
+
+        // 再尝试将进度退回到 1
+
+        await expect(
+
+            repository.update({
+
+                taskId,
+
+                status: 'running',
+
+                completedItems: 1,
+
+                currentItemId: 'doc-002'
+            })
+
+        ).rejects.toBeInstanceOf(
+            TaskProgressRegressionError
+        );
+
+
+        // 验证数据库中的进度没有改变
+
+        const current = await repository.findById(
+            taskId
+        );
+
+        expect(current?.completedItems).toBe(2);
     });
 
 });

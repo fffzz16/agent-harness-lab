@@ -25,8 +25,14 @@ import type {
 } from './task.repository.js';
 
 import {
-    TaskAlreadyExistsError
+    TaskAlreadyExistsError,
+    TaskProgressRegressionError
 } from '../errors/task.errors.js';
+
+import {
+    isValidCompletedItems,
+    MAX_COMPLETED_ITEMS
+} from '../domain/task-progress.js';
 
 // =====================================================
 // 1. PostgreSQL Row 类型 TaskRow 继承 QueryResultRow
@@ -45,6 +51,9 @@ interface TaskRow extends QueryResultRow {
     updated_at: Date;
 }
 
+interface TaskProgressRow extends QueryResultRow {
+    completed_items: number;
+}
 
 // =====================================================
 // 2. 数据转换
@@ -213,12 +222,17 @@ export class PgTaskRepository implements TaskRepository {
             'taskId'
         );
 
-        if (
-            !Number.isSafeInteger(input.completedItems) ||
-            input.completedItems < 0
-        ) {
-            throw new Error('completedItems必须是非负安全整数');
+        // Step 1：进度校验
+
+        if (!isValidCompletedItems(input.completedItems)) {
+
+            throw new Error(
+                `completedItems必须是0到${MAX_COMPLETED_ITEMS}之间的整数`
+            );
         }
+
+
+        // Step 2：当前文档校验
 
         if (
             input.currentItemId !== null &&
@@ -227,25 +241,35 @@ export class PgTaskRepository implements TaskRepository {
                 input.currentItemId.trim().length === 0
             )
         ) {
+
             throw new Error('currentItemId无效');
         }
+
 
         const currentItemId =
             input.currentItemId === null
                 ? null
                 : input.currentItemId.trim();
 
+
+        // Step 3：原子更新
+        // 只有新进度大于等于数据库现有进度时才允许更新。
+
         const result = await this.db.query<TaskRow>(
             `
-            UPDATE tasks
-            SET
-                status = $2,
-                completed_items = $3,
-                current_item_id = $4,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE task_id = $1
-            RETURNING *
-            `,
+        UPDATE public.tasks
+
+        SET
+            status = $2,
+            completed_items = $3,
+            current_item_id = $4,
+            updated_at = CURRENT_TIMESTAMP
+
+        WHERE task_id = $1
+          AND completed_items <= $3
+
+        RETURNING *
+        `,
             [
                 taskId,
                 input.status,
@@ -256,12 +280,58 @@ export class PgTaskRepository implements TaskRepository {
 
         const row = result.rows[0];
 
-        if (!row) {
+        if (row) {
+
+            return mapTaskRow(row);
+        }
+
+
+        // Step 4：更新失败后，判断任务是否存在。
+
+        const current = await this.db.query<TaskProgressRow>(
+            `
+        SELECT completed_items
+
+        FROM public.tasks
+
+        WHERE task_id = $1
+        `,
+            [taskId]
+        );
+
+        const currentRow = current.rows[0];
+
+
+        // 任务不存在。
+
+        if (!currentRow) {
+
             return null;
         }
 
-        return mapTaskRow(row);
+
+        // Step 5：判断是否发生进度倒退。
+
+        if (
+            currentRow.completed_items >
+            input.completedItems
+        ) {
+
+            throw new TaskProgressRegressionError(
+                taskId,
+                currentRow.completed_items,
+                input.completedItems
+            );
+        }
+
+
+        // 任务存在，但更新未生效。
+
+        throw new Error(
+            `Task更新失败：${taskId}`
+        );
     }
+
     // -------------------------------------------------
     // 5.3 查询并锁定任务
     // -------------------------------------------------

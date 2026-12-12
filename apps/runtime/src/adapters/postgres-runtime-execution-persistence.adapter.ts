@@ -39,6 +39,28 @@ import {
 import type {
     DatabaseExecutor
 } from '../db/database-executor.js';
+
+import {
+    PgResultRepository
+} from '../repositories/postgres-result.repository.js';
+
+import {
+    TaskItemResultAlreadyCompletedError
+} from '../errors/result.errors.js';
+
+import {
+    CheckpointVersionExhaustedError
+} from '../errors/checkpoint.errors.js';
+
+import {
+    isValidCompletedItems,
+    MAX_COMPLETED_ITEMS
+} from '../domain/task-progress.js';
+
+import {
+    MAX_CHECKPOINT_VERSION
+} from '../domain/task-checkpoint.js';
+
 // =====================================================
 // 1. Database Row Types
 // =====================================================
@@ -133,20 +155,14 @@ function requireNonEmptyString(
     return value.trim();
 }
 
-
-function assertNonNegativeSafeInteger(
-    value: unknown,
-    fieldName: string
+function assertValidCompletedItems(
+    value: unknown
 ): void {
 
-    if (
-        typeof value !== 'number' ||
-        !Number.isSafeInteger(value) ||
-        value < 0
-    ) {
+    if (!isValidCompletedItems(value)) {
 
         throw new Error(
-            `${fieldName}必须是非负安全整数`
+            `completedItems必须是0到${MAX_COMPLETED_ITEMS}之间的整数`
         );
     }
 }
@@ -272,9 +288,8 @@ async function loadCheckpointForUpdate(
         );
     }
 
-    assertNonNegativeSafeInteger(
-        row.completed_items,
-        'checkpoint.completedItems'
+    assertValidCompletedItems(
+        row.completed_items
     );
 
     return {
@@ -405,41 +420,17 @@ async function saveResult(
     }
 ): Promise<void> {
 
-    const result = await db.query(
-        `
-        INSERT INTO public.task_item_results (
-            task_id,
-            item_id,
-            result,
-            status
-        )
+    // 使用当前事务的 DatabaseExecutor
+    const repository = new PgResultRepository(db);
 
-        VALUES ($1, $2, $3, $4)
+    const outcome = await repository.saveOrRetry(input);
 
-        ON CONFLICT (task_id, item_id)
+    // 如果原结果已经完成，禁止继续提交事务。
+    if (outcome.status === 'already_completed') {
 
-        DO UPDATE SET
-
-            result = EXCLUDED.result,
-
-            status = EXCLUDED.status,
-
-            produced_at = clock_timestamp()
-
-        RETURNING task_id
-        `,
-        [
+        throw new TaskItemResultAlreadyCompletedError(
             input.taskId,
-            input.itemId,
-            input.result,
-            input.status
-        ]
-    );
-
-    if (result.rows.length !== 1) {
-
-        throw new Error(
-            '保存 Task Item Result 失败'
+            input.itemId
         );
     }
 }
@@ -465,19 +456,22 @@ implements RuntimeExecutionPersistence {
     /**
      * 成功提交一个任务项。
      *
-     * 事务执行顺序：
+    * 事务执行顺序：
      *
      * 1. 锁定 Task
      * 2. 验证 Lease
      * 3. 锁定 Checkpoint
      * 4. 验证 Checkpoint Version
-     * 5. 更新 Checkpoint
-     * 6. 保存 Result
-     * 7. 更新 Task
-     * 8. COMMIT
+     * 5. 验证当前任务项和进度
+     * 6. 检查 Checkpoint Version 是否耗尽
+     * 7. 更新 Checkpoint
+     * 8. 保存 Result
+     * 9. 更新 Task
+     * 10. COMMIT
      *
      * 任意数据库写入失败都会回滚。
      */
+
     async commitCompletedItem(
         input: CommitCompletedItemInput
     ): Promise<RuntimeCommitResult> {
@@ -501,9 +495,8 @@ implements RuntimeExecutionPersistence {
             'expectedCheckpointVersion'
         );
 
-        assertNonNegativeSafeInteger(
-            input.completedItems,
-            'completedItems'
+        assertValidCompletedItems(
+            input.completedItems
         );
 
         const nextItemId =
@@ -566,7 +559,7 @@ implements RuntimeExecutionPersistence {
                     }
 
 
-                    // Step 4：验证当前任务项
+                    // Step 4：验证当前任务项和进度
 
                     assertCurrentItem(
                         checkpoint,
@@ -584,29 +577,42 @@ implements RuntimeExecutionPersistence {
                     }
 
 
-                    // Step 5：更新 Checkpoint
+                    // Step 5：检查 Checkpoint Version 是否耗尽
+
+                    if (
+                        checkpoint.checkpointVersion >=
+                        MAX_CHECKPOINT_VERSION
+                    ) {
+
+                        throw new CheckpointVersionExhaustedError(
+                            context.taskId
+                        );
+                    }
+
+
+                    // Step 6：更新 Checkpoint
 
                     const checkpointUpdate =
                         await db.query(
                             `
-                            UPDATE public.task_checkpoints
+                        UPDATE public.task_checkpoints
 
-                            SET
-                                completed_items = $3,
+                        SET
+                            completed_items = $3,
 
-                                next_item_id = $4,
+                            next_item_id = $4,
 
-                                checkpoint_version =
-                                    checkpoint_version + 1,
+                            checkpoint_version =
+                                checkpoint_version + 1,
 
-                                saved_at = clock_timestamp()
+                            saved_at = clock_timestamp()
 
-                            WHERE task_id = $1
+                        WHERE task_id = $1
 
-                              AND checkpoint_version = $2::BIGINT
+                          AND checkpoint_version = $2::BIGINT
 
-                            RETURNING task_id
-                            `,
+                        RETURNING task_id
+                        `,
                             [
                                 context.taskId,
                                 input.expectedCheckpointVersion,
@@ -625,7 +631,7 @@ implements RuntimeExecutionPersistence {
                     }
 
 
-                    // Step 6：保存成功结果
+                    // Step 7：保存已完成 Result
 
                     await saveResult(
                         db,
@@ -638,40 +644,40 @@ implements RuntimeExecutionPersistence {
                     );
 
 
-                    // Step 7：更新 Task
+                    // Step 8：更新 Task
 
                     const taskUpdate =
                         await db.query(
                             `
-                            UPDATE public.tasks
+                        UPDATE public.tasks
 
-                            SET
-                                status = CASE
+                        SET
+                            status = CASE
 
-                                    WHEN $3::TEXT IS NULL
-                                        THEN 'completed'
+                                WHEN $3::TEXT IS NULL
+                                    THEN 'completed'
 
-                                    ELSE 'running'
+                                ELSE 'running'
 
-                                END,
+                            END,
 
-                                completed_items = $2,
+                            completed_items = $2,
 
-                                current_item_id = $3,
+                            current_item_id = $3,
 
-                                updated_at = clock_timestamp()
+                            updated_at = clock_timestamp()
 
-                            WHERE task_id = $1
+                        WHERE task_id = $1
 
-                              AND lease_owner = $4
+                          AND lease_owner = $4
 
-                              AND fencing_token = $5::BIGINT
+                          AND fencing_token = $5::BIGINT
 
-                              AND lease_expires_at >
-                                  clock_timestamp()
+                          AND lease_expires_at >
+                              clock_timestamp()
 
-                            RETURNING task_id
-                            `,
+                        RETURNING task_id
+                        `,
                             [
                                 context.taskId,
                                 input.completedItems,
@@ -689,7 +695,7 @@ implements RuntimeExecutionPersistence {
                     }
 
 
-                    // Step 8：TransactionManager 自动 COMMIT
+                    // Step 9：TransactionManager 自动 COMMIT
 
                     return {
                         status: 'committed'
@@ -755,9 +761,8 @@ implements RuntimeExecutionPersistence {
             'expectedCheckpointVersion'
         );
 
-        assertNonNegativeSafeInteger(
-            input.completedItems,
-            'completedItems'
+        assertValidCompletedItems(
+            input.completedItems
         );
 
         try {

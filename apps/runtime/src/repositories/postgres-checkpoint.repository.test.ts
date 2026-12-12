@@ -15,6 +15,7 @@ import {
 } from './postgres-checkpoint.repository.js';
 
 import {
+    InvalidTaskCheckpointError,
     TaskCheckpointAlreadyExistsError,
     CheckpointTaskNotFoundError,
     TaskCheckpointNotFoundError,
@@ -542,5 +543,90 @@ describe('PgCheckpointRepository Tests', () => {
             CheckpointVersionExhaustedError
         );
     });
+
+
+    // -------------------------------------------------
+    // 6.14 Domain Validation
+    // -------------------------------------------------
+
+    it('completedItems超过PostgreSQL INTEGER最大值时应该拒绝更新', async () => {
+
+        const taskId = 'checkpoint-test-014';
+
+        await createCheckpoint(taskId);
+
+        await expect(
+            repository.update({
+
+                taskId,
+
+                expectedVersion: 1,
+
+                completedItems: 2_147_483_648,
+
+                nextItemId: 'doc-002'
+            })
+        ).rejects.toBeInstanceOf(
+            InvalidTaskCheckpointError
+        );
+
+
+        // 验证数据库没有发生修改
+
+        const checkpoint =
+            await repository.findByTaskId(taskId);
+
+        expect(checkpoint).toMatchObject({
+
+            completedItems: 0,
+
+            checkpointVersion: 1,
+
+            nextItemId: 'doc-001'
+        });
+    });
+
+
+    it('expectedVersion超过最大安全整数时应该拒绝更新', async () => {
+
+        const taskId = 'checkpoint-test-015';
+
+        await createCheckpoint(taskId);
+
+        await expect(
+            repository.update({
+
+                taskId,
+
+                expectedVersion:
+                    Number.MAX_SAFE_INTEGER + 1,
+
+                completedItems: 1,
+
+                nextItemId: 'doc-002'
+            })
+        ).rejects.toBeInstanceOf(
+            InvalidTaskCheckpointError
+        );
+
+
+        // 验证数据库没有发生修改
+
+        const checkpoint =
+            await repository.findByTaskId(taskId);
+
+        expect(checkpoint).toMatchObject({
+
+            completedItems: 0,
+
+            checkpointVersion: 1,
+
+            nextItemId: 'doc-001'
+        });
+    });
+
+
+
+
 
 });

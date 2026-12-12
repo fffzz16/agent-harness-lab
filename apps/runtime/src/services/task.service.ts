@@ -13,16 +13,19 @@ import type {
     UpdateTaskInput
 } from '../domain/task.js';
 
+import {
+    isValidCompletedItems,
+    MAX_COMPLETED_ITEMS
+} from '../domain/task-progress.js';
+
 import type {
     TaskRepository
 } from '../repositories/task.repository.js';
 
 import {
     InvalidTaskInputError,
-    InvalidTaskStateError,
-    TaskProgressRegressionError
+    InvalidTaskStateError
 } from '../errors/task.errors.js';
-
 
 // =====================================================
 // 1. 辅助校验函数
@@ -158,10 +161,10 @@ export class TaskService {
             );
         }
 
-        if (!isValidCount(input.completedItems)) {
+        if (!isValidCompletedItems(input.completedItems)) {
 
             throw new InvalidTaskInputError(
-                'completedItems必须是非负安全整数'
+                `completedItems必须是0到${MAX_COMPLETED_ITEMS}之间的整数`
             );
         }
 
@@ -216,40 +219,12 @@ export class TaskService {
         }
 
 
-        // Step 4：查询当前任务
-
-        const currentTask = await this.taskRepository.findById(
-            normalizedInput.taskId
-        );
-
-        if (!currentTask) {
-
-            return null;
-        }
-
-
-        // Step 5：检查进度是否倒退
-
-        if (
-            normalizedInput.completedItems <
-            currentTask.completedItems
-        ) {
-
-            throw new TaskProgressRegressionError(
-                normalizedInput.taskId,
-                currentTask.completedItems,
-                normalizedInput.completedItems
-            );
-        }
-
-
-        // Step 6：调用 Repository 更新
+        // Step 4：调用 Repository 原子更新
 
         return await this.taskRepository.update(
             normalizedInput
         );
     }
-
 
     // -------------------------------------------------
     // 2.4 删除任务
