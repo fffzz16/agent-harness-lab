@@ -21,9 +21,13 @@ import type {
 import {
     TaskItemResultAlreadyExistsError,
     ResultTaskNotFoundError,
-    InvalidTaskItemResultError
+    InvalidTaskItemResultError,
+    TaskItemResultAlreadyCompletedError
 } from '../errors/result.errors.js';
 
+import type {
+    SaveTaskItemResultOutcome
+} from '../domain/task-item-result.js';
 
 // =====================================================
 // 1. Database Row
@@ -42,6 +46,9 @@ interface ResultRow extends QueryResultRow {
     produced_at: Date;
 }
 
+interface ResultStatusRow extends QueryResultRow {
+    status: TaskItemResultStatus;
+}
 
 // =====================================================
 // 2. Row Mapping
@@ -263,6 +270,90 @@ export class PgResultRepository implements ResultRepository {
     }
 
 
+    async saveOrRetry(
+        input: CreateTaskItemResultInput
+    ): Promise<SaveTaskItemResultOutcome> {
+
+        const taskId = requireNonEmptyString(
+            input.taskId,
+            'taskId'
+        );
+
+        const itemId = requireNonEmptyString(
+            input.itemId,
+            'itemId'
+        );
+
+        const resultText = requireValidResult(
+            input.result
+        );
+
+        const status = requireValidStatus(
+            input.status
+        );
+
+        try {
+
+            const queryResult = await this.db.query<ResultRow>(
+                `
+            INSERT INTO public.task_item_results AS existing (
+                task_id,
+                item_id,
+                result,
+                status
+            )
+
+            VALUES ($1, $2, $3, $4)
+
+            ON CONFLICT (task_id, item_id)
+
+            DO UPDATE SET
+
+                result = EXCLUDED.result,
+
+                status = EXCLUDED.status,
+
+                produced_at = clock_timestamp()
+
+            WHERE existing.status = 'failed'
+
+            RETURNING *
+            `,
+                [
+                    taskId,
+                    itemId,
+                    resultText,
+                    status
+                ]
+            );
+
+            const row = queryResult.rows[0];
+
+            // 首次创建或更新 failed 记录
+            if (row) {
+
+                return {
+                    status: 'saved',
+                    result: mapResultRow(row)
+                };
+            }
+
+            // 已有 completed 记录，不允许覆盖
+            return {
+                status: 'already_completed'
+            };
+
+        } catch (error) {
+
+            handleDatabaseWriteError(
+                error,
+                taskId,
+                itemId
+            );
+        }
+    }
+
+
     // -------------------------------------------------
     // 5.2 Find By Task And Item
     // -------------------------------------------------
@@ -334,17 +425,23 @@ export class PgResultRepository implements ResultRepository {
 
         try {
 
+            // Step 1：只允许更新 failed 记录
+
             const queryResult = await this.db.query<ResultRow>(
                 `
-                UPDATE public.task_item_results
-                SET
-                    result = $3,
-                    status = $4,
-                    produced_at = CURRENT_TIMESTAMP
-                WHERE task_id = $1
-                  AND item_id = $2
-                RETURNING *
-                `,
+            UPDATE public.task_item_results
+
+            SET
+                result = $3,
+                status = $4,
+                produced_at = clock_timestamp()
+
+            WHERE task_id = $1
+              AND item_id = $2
+              AND status = 'failed'
+
+            RETURNING *
+            `,
                 [
                     taskId,
                     itemId,
@@ -355,12 +452,47 @@ export class PgResultRepository implements ResultRepository {
 
             const row = queryResult.rows[0];
 
-            if (!row) {
+            if (row) {
+                return mapResultRow(row);
+            }
 
+            // Step 2：判断记录是否存在
+
+            const existing =
+                await this.db.query<ResultStatusRow>(
+                    `
+                SELECT status
+
+                FROM public.task_item_results
+
+                WHERE task_id = $1
+                  AND item_id = $2
+                `,
+                    [
+                        taskId,
+                        itemId
+                    ]
+                );
+
+            const current = existing.rows[0];
+
+            if (!current) {
                 return null;
             }
 
-            return mapResultRow(row);
+            // Step 3：完成结果不可修改
+
+            if (current.status === 'completed') {
+
+                throw new TaskItemResultAlreadyCompletedError(
+                    taskId,
+                    itemId
+                );
+            }
+
+            throw new Error(
+                `Task item result update failed: ${taskId}/${itemId}`
+            );
 
         } catch (error) {
 

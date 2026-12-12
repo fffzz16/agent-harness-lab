@@ -1,8 +1,10 @@
 
 import type {
     TaskItemResult,
+    TaskItemResultStatus,
     CreateTaskItemResultInput,
-    UpdateTaskItemResultInput
+    UpdateTaskItemResultInput,
+    SaveTaskItemResultOutcome
 } from '../domain/task-item-result.js';
 
 import type {
@@ -10,8 +12,69 @@ import type {
 } from '../repositories/result.repository.js';
 
 import {
-    TaskItemResultAlreadyExistsError
+    TaskItemResultAlreadyExistsError,
+    TaskItemResultAlreadyCompletedError,
+    InvalidTaskItemResultError
 } from '../errors/result.errors.js';
+
+
+// =====================================================
+// 1. Input Validation
+// =====================================================
+
+function requireNonEmptyString(
+    value: unknown,
+    fieldName: string
+): string {
+
+    if (
+        typeof value !== 'string' ||
+        value.trim().length === 0
+    ) {
+
+        throw new InvalidTaskItemResultError(
+            `${fieldName}不能为空`
+        );
+    }
+
+    return value.trim();
+}
+
+
+function requireValidResult(
+    value: unknown
+): string {
+
+    if (
+        typeof value !== 'string' ||
+        value.trim().length === 0
+    ) {
+
+        throw new InvalidTaskItemResultError(
+            'result不能为空'
+        );
+    }
+
+    return value;
+}
+
+
+function requireValidStatus(
+    value: unknown
+): TaskItemResultStatus {
+
+    if (
+        value !== 'completed' &&
+        value !== 'failed'
+    ) {
+
+        throw new InvalidTaskItemResultError(
+            'status必须是completed或failed'
+        );
+    }
+
+    return value;
+}
 
 
 /**
@@ -64,6 +127,93 @@ export class FakeResultRepository implements ResultRepository {
     }
 
 
+    async saveOrRetry(
+        input: CreateTaskItemResultInput
+    ): Promise<SaveTaskItemResultOutcome> {
+
+        // Step 1：输入校验与规范化
+
+        const taskId = requireNonEmptyString(
+            input.taskId,
+            'taskId'
+        );
+
+        const itemId = requireNonEmptyString(
+            input.itemId,
+            'itemId'
+        );
+
+        const resultText = requireValidResult(
+            input.result
+        );
+
+        const status = requireValidStatus(
+            input.status
+        );
+
+
+        // Step 2：查找已有结果
+
+        const index = this.results.findIndex(
+            item =>
+                item.taskId === taskId &&
+                item.itemId === itemId
+        );
+
+
+        // Step 3：构造新结果
+
+        const newResult: TaskItemResult = {
+
+            taskId,
+
+            itemId,
+
+            result: resultText,
+
+            status,
+
+            producedAt: new Date().toISOString()
+        };
+
+
+        // Step 4：首次创建
+
+        if (index === -1) {
+
+            this.results.push(newResult);
+
+            return {
+                status: 'saved',
+                result: { ...newResult }
+            };
+        }
+
+
+        const current = this.results[index];
+
+
+        // Step 5：已完成结果禁止覆盖
+
+        if (current.status === 'completed') {
+
+            return {
+                status: 'already_completed'
+            };
+        }
+
+
+        // Step 6：失败结果允许重试
+
+        this.results[index] = newResult;
+
+        return {
+            status: 'saved',
+            result: { ...newResult }
+        };
+    }
+
+
     // 查询单条结果
     async findByTaskAndItem(
         taskId: string,
@@ -96,6 +246,13 @@ export class FakeResultRepository implements ResultRepository {
         }
 
         const currentResult = this.results[index];
+        if (currentResult.status === 'completed') {
+
+            throw new TaskItemResultAlreadyCompletedError(
+                input.taskId,
+                input.itemId
+            );
+        }
 
         const updatedResult: TaskItemResult = {
 

@@ -50,3 +50,23 @@ export class InvalidTaskItemResultError extends Error {
         this.name = 'InvalidTaskItemResultError';
     }
 }
+
+// =====================================================
+// 4. 已完成结果不允许覆盖
+// =====================================================
+
+export class TaskItemResultAlreadyCompletedError
+extends Error {
+
+    constructor(
+        taskId: string,
+        itemId: string
+    ) {
+
+        super(
+            `Task item result is already completed: ${taskId}/${itemId}`
+        );
+
+        this.name = 'TaskItemResultAlreadyCompletedError';
+    }
+}

@@ -34,3 +34,21 @@ export type UpdateTaskItemResultInput =
         TaskItemResult,
         'taskId' | 'itemId' | 'result' | 'status'
     >;
+
+/**
+ * 保存任务项结果的执行状态
+ *
+ * saved:
+ *     成功创建或更新失败记录
+ *
+ * already_completed:
+ *     已经存在完成记录，本次不修改
+ */
+export type SaveTaskItemResultOutcome =
+    | {
+        status: 'saved';
+        result: TaskItemResult;
+    }
+    | {
+        status: 'already_completed';
+    };

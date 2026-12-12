@@ -23,6 +23,9 @@ import type {
     CreateTaskItemResultInput
 } from '../domain/task-item-result.js';
 
+import {
+    TaskItemResultAlreadyCompletedError
+} from '../errors/result.errors.js';
 
 // =====================================================
 // 1. Test Environment
@@ -276,7 +279,8 @@ describe('PgResultRepository Tests', () => {
         await repository.create(
             makeResultInput(
                 'result-test-005',
-                'doc-005'
+                'doc-005',
+                'failed'
             )
         );
 
@@ -512,6 +516,176 @@ describe('PgResultRepository Tests', () => {
         );
 
         expect(result).toBeNull();
+    });
+
+    it('completed结果不能被update覆盖', async () => {
+
+        await createTask('result-test-013');
+
+        await repository.create(
+            makeResultInput(
+                'result-test-013',
+                'doc-001',
+                'completed'
+            )
+        );
+
+        await expect(
+            repository.update({
+
+                taskId: 'result-test-013',
+
+                itemId: 'doc-001',
+
+                result: 'New result',
+
+                status: 'failed'
+            })
+        ).rejects.toBeInstanceOf(
+            TaskItemResultAlreadyCompletedError
+        );
+
+        const saved = await repository.findByTaskAndItem(
+            'result-test-013',
+            'doc-001'
+        );
+
+        expect(saved?.status).toBe('completed');
+
+        expect(saved?.result).toBe(
+            'Result content for doc-001'
+        );
+    });
+
+
+    it('saveOrRetry应该允许failed更新为completed', async () => {
+
+        await createTask('result-test-014');
+
+        await repository.create(
+            makeResultInput(
+                'result-test-014',
+                'doc-001',
+                'failed'
+            )
+        );
+
+        const outcome = await repository.saveOrRetry({
+
+            taskId: 'result-test-014',
+
+            itemId: 'doc-001',
+
+            result: 'Retry succeeded',
+
+            status: 'completed'
+        });
+
+        expect(outcome.status).toBe('saved');
+
+        if (outcome.status === 'saved') {
+            expect(outcome.result.status).toBe('completed');
+        }
+    });
+
+    it('saveOrRetry不能覆盖completed结果', async () => {
+
+        await createTask('result-test-015');
+
+        await repository.create(
+            makeResultInput(
+                'result-test-015',
+                'doc-001',
+                'completed'
+            )
+        );
+
+        const outcome = await repository.saveOrRetry({
+
+            taskId: 'result-test-015',
+
+            itemId: 'doc-001',
+
+            result: 'Overwritten result',
+
+            status: 'failed'
+        });
+
+        expect(outcome).toEqual({
+            status: 'already_completed'
+        });
+
+        const saved = await repository.findByTaskAndItem(
+            'result-test-015',
+            'doc-001'
+        );
+
+        expect(saved?.result).toBe(
+            'Result content for doc-001'
+        );
+
+        expect(saved?.status).toBe('completed');
+    });
+
+    it('并发重试不能覆盖已经完成的结果', async () => {
+
+        await createTask('result-test-016');
+
+        await repository.create(
+            makeResultInput(
+                'result-test-016',
+                'doc-001',
+                'failed'
+            )
+        );
+
+        const outcomes = await Promise.all([
+
+            repository.saveOrRetry({
+
+                taskId: 'result-test-016',
+
+                itemId: 'doc-001',
+
+                result: 'Retry A',
+
+                status: 'completed'
+            }),
+
+            repository.saveOrRetry({
+
+                taskId: 'result-test-016',
+
+                itemId: 'doc-001',
+
+                result: 'Retry B',
+
+                status: 'completed'
+            })
+
+        ]);
+
+        expect(
+            outcomes.filter(item => item.status === 'saved')
+        ).toHaveLength(1);
+
+        expect(
+            outcomes.filter(
+                item => item.status === 'already_completed'
+            )
+        ).toHaveLength(1);
+
+        const saved = await repository.findByTaskAndItem(
+            'result-test-016',
+            'doc-001'
+        );
+
+        expect(saved?.status).toBe('completed');
+
+        expect([
+            'Retry A',
+            'Retry B'
+        ]).toContain(saved?.result);
     });
 
 });

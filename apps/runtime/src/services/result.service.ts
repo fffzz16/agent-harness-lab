@@ -21,6 +21,9 @@ import {
     InvalidTaskItemResultError
 } from '../errors/result.errors.js';
 
+import type {
+    SaveTaskItemResultOutcome
+} from '../domain/task-item-result.js';
 
 // =====================================================
 // 1. 辅助校验函数
@@ -219,6 +222,56 @@ export class ResultService {
         );
     }
 
+    async saveResult(
+        input: CreateTaskItemResultInput
+    ): Promise<SaveTaskItemResultOutcome> {
+
+        // Step 1：输入校验
+
+        if (
+            !input ||
+            !isNonEmptyString(input.taskId) ||
+            !isNonEmptyString(input.itemId)
+        ) {
+
+            throw new InvalidTaskItemResultError(
+                'taskId和itemId不能为空'
+            );
+        }
+
+        if (!isValidResult(input.result)) {
+
+            throw new InvalidTaskItemResultError(
+                'result不能为空'
+            );
+        }
+
+        if (!isValidStatus(input.status)) {
+
+            throw new InvalidTaskItemResultError(
+                '无效的结果状态'
+            );
+        }
+
+        // Step 2：规范化输入
+
+        const normalizedInput: CreateTaskItemResultInput = {
+
+            taskId: input.taskId.trim(),
+
+            itemId: input.itemId.trim(),
+
+            result: input.result,
+
+            status: input.status
+        };
+
+        // Step 3：调用统一保存接口
+
+        return await this.resultRepository.saveOrRetry(
+            normalizedInput
+        );
+    }
 
     // -------------------------------------------------
     // 2.4 查询任务全部结果

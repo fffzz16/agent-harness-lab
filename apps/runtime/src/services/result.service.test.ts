@@ -16,7 +16,8 @@ import {
 
 import {
     InvalidTaskItemResultError,
-    TaskItemResultAlreadyExistsError
+    TaskItemResultAlreadyExistsError,
+    TaskItemResultAlreadyCompletedError
 } from '../errors/result.errors.js';
 
 import type {
@@ -338,5 +339,217 @@ describe('ResultService Tests', () => {
             TaskItemResultAlreadyExistsError
         );
     });
+
+
+    // =====================================================
+    // 3.13 saveResult 首次保存
+    // =====================================================
+
+    it('saveResult应该成功创建首次结果', async () => {
+
+        const outcome = await service.saveResult({
+
+            taskId: 'task-009',
+
+            itemId: 'doc-001',
+
+            result: 'First result',
+
+            status: 'completed'
+        });
+
+        expect(outcome.status).toBe('saved');
+
+        if (outcome.status === 'saved') {
+
+            expect(outcome.result.result).toBe('First result');
+
+            expect(outcome.result.status).toBe('completed');
+        }
+    });
+
+
+    // =====================================================
+    // 3.14 failed -> completed
+    // =====================================================
+
+    it('saveResult应该允许failed重试为completed', async () => {
+
+        await service.createResult({
+
+            taskId: 'task-010',
+
+            itemId: 'doc-001',
+
+            result: 'First attempt failed',
+
+            status: 'failed'
+        });
+
+        const outcome = await service.saveResult({
+
+            taskId: 'task-010',
+
+            itemId: 'doc-001',
+
+            result: 'Retry succeeded',
+
+            status: 'completed'
+        });
+
+        expect(outcome.status).toBe('saved');
+
+        const saved = await service.getResult(
+            'task-010',
+            'doc-001'
+        );
+
+        expect(saved?.status).toBe('completed');
+
+        expect(saved?.result).toBe('Retry succeeded');
+    });
+
+
+    // =====================================================
+    // 3.15 failed -> failed
+    // =====================================================
+
+    it('saveResult应该允许failed重试为failed', async () => {
+
+        await service.createResult({
+
+            taskId: 'task-011',
+
+            itemId: 'doc-001',
+
+            result: 'First failure',
+
+            status: 'failed'
+        });
+
+        const outcome = await service.saveResult({
+
+            taskId: 'task-011',
+
+            itemId: 'doc-001',
+
+            result: 'Second failure',
+
+            status: 'failed'
+        });
+
+        expect(outcome.status).toBe('saved');
+
+        const saved = await service.getResult(
+            'task-011',
+            'doc-001'
+        );
+
+        expect(saved?.result).toBe('Second failure');
+
+        expect(saved?.status).toBe('failed');
+    });
+
+
+    // =====================================================
+    // 3.16 completed 不允许覆盖
+    // =====================================================
+
+    it('saveResult不能覆盖已经completed的结果', async () => {
+
+        await service.createResult({
+
+            taskId: 'task-012',
+
+            itemId: 'doc-001',
+
+            result: 'Original result',
+
+            status: 'completed'
+        });
+
+        const outcome = await service.saveResult({
+
+            taskId: 'task-012',
+
+            itemId: 'doc-001',
+
+            result: 'Overwritten result',
+
+            status: 'failed'
+        });
+
+        expect(outcome).toEqual({
+
+            status: 'already_completed'
+        });
+
+        const saved = await service.getResult(
+            'task-012',
+            'doc-001'
+        );
+
+        expect(saved?.result).toBe('Original result');
+
+        expect(saved?.status).toBe('completed');
+    });
+
+
+    // =====================================================
+    // 3.17 updateResult 不允许修改 completed
+    // =====================================================
+
+    it('updateResult不能修改已经completed的结果', async () => {
+
+        await service.createResult({
+
+            taskId: 'task-013',
+
+            itemId: 'doc-001',
+
+            result: 'Original result',
+
+            status: 'completed'
+        });
+
+        await expect(
+            service.updateResult({
+
+                taskId: 'task-013',
+
+                itemId: 'doc-001',
+
+                result: 'New result',
+
+                status: 'failed'
+            })
+        ).rejects.toBeInstanceOf(
+            TaskItemResultAlreadyCompletedError
+        );
+    });
+
+
+    // =====================================================
+    // 3.18 saveResult 输入校验
+    // =====================================================
+
+    it('saveResult不允许空结果内容', async () => {
+
+        await expect(
+            service.saveResult({
+
+                taskId: 'task-014',
+
+                itemId: 'doc-001',
+
+                result: '  ',
+
+                status: 'completed'
+            })
+        ).rejects.toBeInstanceOf(
+            InvalidTaskItemResultError
+        );
+    });
+
 
 });
