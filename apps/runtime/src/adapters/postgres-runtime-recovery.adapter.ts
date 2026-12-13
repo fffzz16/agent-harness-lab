@@ -18,10 +18,6 @@ import {
 } from '../db/transaction-manager.js';
 
 import {
-    PgTaskManifestRepository
-} from '../repositories/postgres-task-manifest.repository.js';
-
-import {
     RecoveryService
 } from '../services/recovery.service.js';
 
@@ -200,17 +196,13 @@ implements RuntimeRecoveryPort {
 
 
                     // =====================================
-                    // Step 5：读取完整 Manifest
+                    // Step 5：获取 Recovery 返回的 Manifest
                     // =====================================
 
-                    const manifestRepository =
-                        new PgTaskManifestRepository(db);
+                    // Coordinator 已经读取并验证 Manifest。
+                    // 直接复用，避免重复查询数据库。
 
-                    const items =
-                        await manifestRepository.listByTask(
-                            taskId
-                        );
-
+                    const items = recovery.items;
 
                     // =====================================
                     // Step 6：最终验证 Lease

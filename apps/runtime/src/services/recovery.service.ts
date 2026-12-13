@@ -2,39 +2,24 @@
 /**
  * RecoveryService
  *
- * 负责从 PostgreSQL 恢复任务执行状态。
+ * 负责管理任务恢复的事务边界。
  *
  * 职责：
- * 1. 读取任务
- * 2. 读取 Manifest
- * 3. 读取处理结果
- * 4. 读取 Checkpoint
- * 5. 计算 RecoveryPlan
- * 6. 修复 Checkpoint
- * 7. 修复 Task 状态
+ * 1. 管理数据库事务
+ * 2. 创建共享事务连接的 Repository
+ * 3. 创建 RecoveryCoordinator
+ * 4. 调用 Coordinator 执行恢复
  *
- * 所有数据库操作在同一个事务中执行。
+ * 不直接处理恢复业务规则。
  */
-
-import type {
-    Task
-} from '../domain/task.js';
-
-import type {
-    TaskCheckpoint
-} from '../domain/task-checkpoint.js';
-
-import type {
-    RecoveryPlan
-} from '../domain/recovery-plan.js';
-
-import {
-    buildRecoveryPlan
-} from '../domain/recovery-plan.js';
 
 import {
     TransactionManager
 } from '../db/transaction-manager.js';
+
+import type {
+    DatabaseExecutor
+} from '../db/database-executor.js';
 
 import {
     PgTaskRepository
@@ -52,22 +37,21 @@ import {
     PgTaskManifestRepository
 } from '../repositories/postgres-task-manifest.repository.js';
 
+import {
+    RecoveryCoordinator
+} from './recovery-coordinator.js';
+
 import type {
-    DatabaseExecutor
-} from '../db/database-executor.js';
+    RecoveryCoordinatorResult
+} from './recovery-coordinator.js';
+
 
 // =====================================================
 // 1. Recovery Result
 // =====================================================
 
-export interface RecoveryResult {
-
-    task: Task;
-
-    checkpoint: TaskCheckpoint;
-
-    plan: RecoveryPlan;
-}
+export type RecoveryResult =
+    RecoveryCoordinatorResult;
 
 
 // =====================================================
@@ -82,18 +66,19 @@ export class RecoveryService {
     ) {}
 
 
-    // =================================================
-    // 3. Recover Task
-    // =================================================
+    // -------------------------------------------------
+    // 2.1 Recover Task
+    // -------------------------------------------------
 
     async recover(
-    taskId: string
+        taskId: string
     ): Promise<RecoveryResult> {
 
         if (
             typeof taskId !== 'string' ||
             taskId.trim().length === 0
         ) {
+
             throw new Error('taskId不能为空');
         }
 
@@ -107,12 +92,18 @@ export class RecoveryService {
         );
     }
 
+
+    // -------------------------------------------------
+    // 2.2 Recover In Transaction
+    // -------------------------------------------------
+
     /**
-     * 在已有事务中恢复任务。
+     * 在调用方提供的事务中执行 Recovery。
      *
-     * 注意：
-     * 调用方必须已经处于有效的 PostgreSQL 事务中。
      * 本方法不创建新事务。
+     *
+     * 所有 Repository 使用同一个 DatabaseExecutor，
+     * 确保数据库操作处于同一个事务中。
      */
     async recoverInTransaction(
         db: DatabaseExecutor,
@@ -123,14 +114,16 @@ export class RecoveryService {
             typeof taskId !== 'string' ||
             taskId.trim().length === 0
         ) {
+
             throw new Error('taskId不能为空');
         }
 
         const normalizedTaskId = taskId.trim();
 
-        // 将原 recover() 中：
-        //
+
+        // =============================================
         // Step 1：创建共享事务连接的 Repository
+        // =============================================
 
         const taskRepository =
             new PgTaskRepository(db);
@@ -145,293 +138,29 @@ export class RecoveryService {
             new PgTaskManifestRepository(db);
 
 
-        // =====================================
-        // Step 2：锁定并查询任务
-        // =====================================
+        // =============================================
+        // Step 2：创建 RecoveryCoordinator
+        // =============================================
 
-        const task =
-            await taskRepository.findByIdForUpdate(
-                normalizedTaskId
-            );
+        const coordinator = new RecoveryCoordinator({
 
-        if (!task) {
+            taskRepository,
 
-            throw new Error(
-                `Task not found: ${normalizedTaskId}`
-            );
-        }
+            resultRepository,
 
+            checkpointRepository,
 
-        // =====================================
-        // Step 3：查询原始文档清单
-        // =====================================
+            manifestRepository
 
-        const manifest =
-            await manifestRepository.listByTask(
-                normalizedTaskId
-            );
-
-        if (manifest.length === 0) {
-
-            throw new Error(
-                'Task Manifest不存在或为空'
-            );
-        }
+        });
 
 
-        // 验证原始顺序连续
+        // =============================================
+        // Step 3：执行恢复协调
+        // =============================================
 
-        for (
-            let index = 0;
-            index < manifest.length;
-            index++
-        ) {
-
-            const item = manifest[index];
-
-            if (
-                item.taskId !== normalizedTaskId ||
-                item.itemOrder !== index
-            ) {
-
-                throw new Error(
-                    'Task Manifest数据不完整或顺序异常'
-                );
-            }
-        }
-
-
-        const itemIds = manifest.map(
-            item => item.itemId
+        return coordinator.recover(
+            normalizedTaskId
         );
-
-        const itemIdSet = new Set(itemIds);
-
-
-        // =====================================
-        // Step 4：查询处理结果
-        // =====================================
-
-        const results =
-            await resultRepository.listByTask(
-                normalizedTaskId
-            );
-
-
-        // 不允许存在清单之外的结果
-
-        for (const result of results) {
-
-            if (!itemIdSet.has(result.itemId)) {
-
-                throw new Error(
-                    `Result不属于Task Manifest: ${result.itemId}`
-                );
-            }
-        }
-
-
-        // =====================================
-        // Step 5：查询 Checkpoint
-        // =====================================
-
-        const checkpoint =
-            await checkpointRepository.findByTaskId(
-                normalizedTaskId
-            );
-
-        if (!checkpoint) {
-
-            throw new Error(
-                'Task Checkpoint不存在'
-            );
-        }
-
-
-        // 验证 Checkpoint 的进度范围
-
-        if (
-            checkpoint.completedItems >
-            manifest.length
-        ) {
-
-            throw new Error(
-                'Checkpoint完成数量超过Manifest数量'
-            );
-        }
-
-
-        // 验证 Checkpoint 与原始文档顺序
-
-        const expectedNextItemId =
-            checkpoint.completedItems === manifest.length
-                ? null
-                : itemIds[checkpoint.completedItems];
-
-        if (
-            checkpoint.nextItemId !==
-            expectedNextItemId
-        ) {
-
-            throw new Error(
-                'Checkpoint与Manifest不一致'
-            );
-        }
-
-
-        // =====================================
-        // Step 6：计算恢复计划
-        // =====================================
-
-        const plan = buildRecoveryPlan(
-
-            {
-                taskId: normalizedTaskId,
-
-                itemIds
-            },
-
-            results,
-
-            checkpoint.checkpointVersion
-        );
-
-
-        // 已保存的 Checkpoint 不允许超过结果进度
-
-        if (
-            plan.completedItems <
-            checkpoint.completedItems
-        ) {
-
-            throw new Error(
-                'Result进度落后于Checkpoint，拒绝自动恢复'
-            );
-        }
-
-
-        // Task 已经完成但 Result 不完整，属于数据异常
-
-        if (
-            task.status === 'completed' &&
-            plan.nextAct !== 'completed'
-        ) {
-
-            throw new Error(
-                'Task状态为completed，但Result尚未全部完成'
-            );
-        }
-
-
-        // 不允许任务进度倒退
-
-        if (
-            task.completedItems >
-            plan.completedItems
-        ) {
-
-            throw new Error(
-                'Task进度超过Result实际完成进度'
-            );
-        }
-
-
-        // =====================================
-        // Step 7：修复 Checkpoint
-        // =====================================
-
-        let updatedCheckpoint = checkpoint;
-
-        const checkpointChanged =
-
-            checkpoint.completedItems !==
-            plan.completedItems ||
-
-            checkpoint.nextItemId !==
-            plan.nextItemId;
-
-
-        if (checkpointChanged) {
-
-            updatedCheckpoint =
-                await checkpointRepository.update({
-
-                    taskId: normalizedTaskId,
-
-                    expectedVersion:
-                        checkpoint.checkpointVersion,
-
-                    completedItems:
-                        plan.completedItems,
-
-                    nextItemId:
-                        plan.nextItemId
-                });
-        }
-
-
-        // =====================================
-        // Step 8：修复 Task 状态
-        // =====================================
-
-        const nextStatus =
-
-            plan.nextAct === 'completed'
-                ? 'completed'
-                : 'running';
-
-
-        const taskChanged =
-
-            task.status !== nextStatus ||
-
-            task.completedItems !==
-            plan.completedItems ||
-
-            task.currentItemId !==
-            plan.nextItemId;
-
-
-        let updatedTask = task;
-
-        if (taskChanged) {
-
-            const result =
-                await taskRepository.update({
-
-                    taskId: normalizedTaskId,
-
-                    status: nextStatus,
-
-                    completedItems:
-                        plan.completedItems,
-
-                    currentItemId:
-                        plan.nextItemId
-                });
-
-            if (!result) {
-
-                throw new Error(
-                    'Task更新失败'
-                );
-            }
-
-            updatedTask = result;
-        }
-
-
-        // =====================================
-        // Step 9：返回恢复结果
-        // =====================================
-
-        return {
-
-            task: updatedTask,
-
-            checkpoint: updatedCheckpoint,
-
-            plan
-        };
     }
 }

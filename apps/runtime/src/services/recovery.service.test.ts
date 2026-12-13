@@ -48,7 +48,10 @@ const repositoryMocks = vi.hoisted(() => ({
 
     updateCheckpoint: vi.fn(),
 
-    listManifest: vi.fn()
+    listManifest: vi.fn(),
+
+    // 记录四个 Repository 接收到的数据库执行器
+    repositoryExecutors: [] as unknown[]
 
 }));
 
@@ -61,7 +64,11 @@ vi.mock('../repositories/postgres-task.repository.js', () => ({
 
     PgTaskRepository: class {
 
-        constructor(_db: unknown) {}
+        constructor(db: unknown) {
+
+            repositoryMocks.repositoryExecutors.push(db);
+
+        }
 
         findByIdForUpdate =
             repositoryMocks.findTaskForUpdate;
@@ -78,7 +85,11 @@ vi.mock('../repositories/postgres-result.repository.js', () => ({
 
     PgResultRepository: class {
 
-        constructor(_db: unknown) {}
+        constructor(db: unknown) {
+
+            repositoryMocks.repositoryExecutors.push(db);
+
+        }
 
         listByTask =
             repositoryMocks.listResults;
@@ -92,7 +103,11 @@ vi.mock('../repositories/postgres-checkpoint.repository.js', () => ({
 
     PgCheckpointRepository: class {
 
-        constructor(_db: unknown) {}
+        constructor(db: unknown) {
+
+            repositoryMocks.repositoryExecutors.push(db);
+
+        }
 
         findByTaskId =
             repositoryMocks.findCheckpoint;
@@ -109,7 +124,11 @@ vi.mock('../repositories/postgres-task-manifest.repository.js', () => ({
 
     PgTaskManifestRepository: class {
 
-        constructor(_db: unknown) {}
+        constructor(db: unknown) {
+
+            repositoryMocks.repositoryExecutors.push(db);
+
+        }
 
         listByTask =
             repositoryMocks.listManifest;
@@ -232,6 +251,8 @@ beforeEach(() => {
 
     vi.resetAllMocks();
 
+    repositoryMocks.repositoryExecutors.length = 0;
+
     // 模拟事务执行器
     const db = {} as DatabaseExecutor;
 
@@ -328,7 +349,9 @@ beforeEach(() => {
 // 7. RecoveryService Tests
 // =====================================================
 
-describe('RecoveryService Tests', () => {
+describe(
+    'RecoveryService / RecoveryCoordinator Tests',
+    () => {
 
 
     // -------------------------------------------------
@@ -338,6 +361,15 @@ describe('RecoveryService Tests', () => {
     it('应该成功恢复失败任务并修复Checkpoint', async () => {
 
         const result = await service.recover(TASK_ID);
+
+        // 验证完整 Manifest 被返回
+        expect(result.items).toEqual([
+
+            makeManifestItem('doc-001', 0),
+
+            makeManifestItem('doc-002', 1)
+
+        ]);
 
         expect(result.plan).toEqual({
 
@@ -838,5 +870,41 @@ describe('RecoveryService Tests', () => {
         ).not.toHaveBeenCalled();
 
     });
+
+    // -------------------------------------------------
+    // 7.X Transaction Boundary
+    // -------------------------------------------------
+    it(
+        'recoverInTransaction应该复用同一个DatabaseExecutor且不创建嵌套事务',
+        async () => {
+
+            // 模拟调用方已经提供的事务连接
+            const db = {} as DatabaseExecutor;
+
+            // 直接执行事务内部恢复
+            await service.recoverInTransaction(
+                db,
+                TASK_ID
+            );
+
+            // 不允许再次开启事务
+            expect(
+                transactionRun
+            ).not.toHaveBeenCalled();
+
+            // 四个 Repository 必须全部创建
+            expect(
+                repositoryMocks.repositoryExecutors
+            ).toHaveLength(4);
+
+            // 四个 Repository 必须使用同一个事务连接
+            expect(
+                repositoryMocks.repositoryExecutors.every(
+                    executor => executor === db
+                )
+            ).toBe(true);
+
+        }
+    );
 
 });
