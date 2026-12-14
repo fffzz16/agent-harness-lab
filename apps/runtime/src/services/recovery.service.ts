@@ -45,6 +45,9 @@ import type {
     RecoveryCoordinatorResult
 } from './recovery-coordinator.js';
 
+import type {
+    RecoveryCoordinatorPort
+} from './recovery-coordinator.js';
 
 // =====================================================
 // 1. Recovery Result
@@ -142,17 +145,18 @@ export class RecoveryService {
         // Step 2：创建 RecoveryCoordinator
         // =============================================
 
-        const coordinator = new RecoveryCoordinator({
+        const coordinator: RecoveryCoordinatorPort =
+            new RecoveryCoordinator({
 
-            taskRepository,
+                taskRepository,
 
-            resultRepository,
+                resultRepository,
 
-            checkpointRepository,
+                checkpointRepository,
 
-            manifestRepository
+                manifestRepository
 
-        });
+            });
 
 
         // =============================================

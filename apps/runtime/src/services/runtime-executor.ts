@@ -1063,6 +1063,19 @@ export class RuntimeExecutor {
                             break;
                         }
 
+                        const commitSucceeded =
+                            commitResult.status === 'committed' ||
+                            commitResult.status === 'already_committed';
+
+                        if (!commitSucceeded) {
+
+                            finalStatus = 'failed';
+
+                            errorMessage =
+                                '任务项提交返回了无法识别的持久化状态';
+
+                            break;
+                        }
 
                         // ---------------------------------
                         // 8.9 更新本地执行进度

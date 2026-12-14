@@ -91,6 +91,26 @@ interface CheckpointGuardRow extends QueryResultRow {
     checkpoint_version: string;
 }
 
+interface ManifestReplayRow extends QueryResultRow {
+
+    item_order: number;
+
+    next_item_id: string | null;
+}
+
+interface TaskReplayRow extends QueryResultRow {
+
+    status: string;
+
+    completed_items: number;
+
+    current_item_id: string | null;
+}
+
+type CompletedCommitReplayOutcome =
+    | 'not_committed'
+    | 'already_committed'
+    | 'payload_conflict';
 
 // =====================================================
 // 2. Internal Types
@@ -245,7 +265,7 @@ function normalizeLeaseContext(
 async function loadCheckpointForUpdate(
     db: DatabaseExecutor,
     taskId: string
-): Promise<CheckpointSnapshot> {
+): Promise<CheckpointSnapshot | null> {
 
     const result = await db.query<CheckpointGuardRow>(
         `
@@ -268,10 +288,7 @@ async function loadCheckpointForUpdate(
     const row = result.rows[0];
 
     if (!row) {
-
-        throw new Error(
-            `Task Checkpoint 不存在：${taskId}`
-        );
+        return null;
     }
 
     const checkpointVersion = Number(
@@ -397,6 +414,268 @@ function assertCurrentItem(
 }
 
 
+/**
+ * 检查一次成功提交是否已经完成。
+ *
+ * 必须同时验证：
+ *
+ * 1. Checkpoint Version 已经向前推进
+ * 2. Checkpoint 已经包含当前任务项
+ * 3. Manifest 中的 item_order 正确
+ * 4. Manifest 中的下一个任务项正确
+ * 5. Result 已经 completed
+ * 6. Result 内容与本次请求完全一致
+ *
+ * 该函数只进行读取，不修改数据库。
+ */
+async function resolveCompletedCommitReplay(
+    db: DatabaseExecutor,
+    checkpoint: CheckpointSnapshot,
+    input: Pick<
+        CommitCompletedItemInput,
+        | 'taskId'
+        | 'itemId'
+        | 'result'
+        | 'expectedCheckpointVersion'
+        | 'completedItems'
+        | 'nextItemId'
+    >
+): Promise<CompletedCommitReplayOutcome> {
+
+    // Step 1：确认 Checkpoint 确实已经推进
+
+    if (
+        checkpoint.checkpointVersion <=
+        input.expectedCheckpointVersion ||
+
+        checkpoint.completedItems <
+        input.completedItems
+    ) {
+
+        return 'not_committed';
+    }
+
+    // Step 2：验证 Task 与 Checkpoint 保持一致
+
+    const taskResult =
+        await db.query<TaskReplayRow>(
+            `
+            SELECT
+
+                status,
+
+                completed_items,
+
+                current_item_id
+
+            FROM public.tasks
+
+            WHERE task_id = $1
+            `,
+            [
+                input.taskId
+            ]
+        );
+
+
+    const task = taskResult.rows[0];
+
+    if (!task) {
+
+        return 'not_committed';
+    }
+
+
+    // Step 2：验证 Task 与 Checkpoint 保持一致
+    // Task 与 Checkpoint 必须保持一致
+
+    if (
+        task.completed_items !==
+        checkpoint.completedItems ||
+
+        task.current_item_id !==
+        checkpoint.nextItemId
+    ) {
+
+        return 'not_committed';
+    }
+
+
+    // Step 3：验证 Task 状态与 Checkpoint 状态一致
+
+    const taskStatusConsistent =
+
+        checkpoint.nextItemId === null
+
+            // Checkpoint 已经没有待处理任务项
+            ? task.status === 'completed'
+
+            // Checkpoint 仍然存在待处理任务项
+            : (
+                task.status === 'running' ||
+
+                task.status === 'failed'
+            );
+
+
+    if (!taskStatusConsistent) {
+
+        return 'not_committed';
+    }
+
+    // Step 3：验证 Manifest 中的任务项位置
+
+    const manifestResult =
+        await db.query<ManifestReplayRow>(
+            `
+            SELECT
+
+                current_item.item_order,
+
+                next_item.item_id AS next_item_id
+
+            FROM public.task_items AS current_item
+
+            LEFT JOIN public.task_items AS next_item
+
+                ON next_item.task_id =
+                    current_item.task_id
+
+                AND next_item.item_order =
+                    current_item.item_order + 1
+
+            WHERE current_item.task_id = $1
+
+              AND current_item.item_id = $2
+            `,
+            [
+                input.taskId,
+                input.itemId
+            ]
+        );
+
+
+    const manifest = manifestResult.rows[0];
+
+    if (!manifest) {
+
+        return 'not_committed';
+    }
+
+
+    // 当前任务项必须对应本次提交的完成数量
+
+    if (
+        manifest.item_order + 1 !==
+        input.completedItems
+    ) {
+
+        return 'not_committed';
+    }
+
+
+    // 下一个任务项必须与原提交请求一致
+
+    if (
+        manifest.next_item_id !==
+        input.nextItemId
+    ) {
+
+        return 'not_committed';
+    }
+
+    const checkpointPositionResult = await db.query<{
+        next_item_id: string | null;
+        next_item_order: number | null;
+    }>(
+        `
+        SELECT
+            next_item.item_id AS next_item_id,
+            next_item.item_order AS next_item_order
+        FROM public.task_items AS completed_item
+        LEFT JOIN LATERAL (
+            SELECT item_id, item_order
+            FROM public.task_items
+            WHERE task_id = completed_item.task_id
+              AND item_order >= $2::integer
+            ORDER BY item_order
+            LIMIT 1
+        ) AS next_item ON TRUE
+        WHERE completed_item.task_id = $1
+          AND completed_item.item_order = $2::integer - 1
+    `,
+        [input.taskId, checkpoint.completedItems]
+    );
+
+    const checkpointPosition = checkpointPositionResult.rows[0];
+
+    if (
+        !checkpointPosition ||
+        checkpointPosition.next_item_id !== checkpoint.nextItemId ||
+        (
+            checkpointPosition.next_item_order !== null &&
+            checkpointPosition.next_item_order !== checkpoint.completedItems
+        )
+    ) {
+        return 'not_committed';
+    }
+
+    // Step 4：查询已经持久化的 Result
+
+    const repository =
+        new PgResultRepository(db);
+
+    const existingResult =
+        await repository.findByTaskAndItem(
+            input.taskId,
+            input.itemId
+        );
+
+
+    if (
+        !existingResult ||
+        existingResult.status !== 'completed'
+    ) {
+
+        return 'not_committed';
+    }
+
+
+    // Step 5：验证结果内容
+
+    if (
+        existingResult.result !== input.result
+    ) {
+
+        return 'payload_conflict';
+    }
+
+    const completedPrefixResult = await db.query<{
+        all_items_completed: boolean;
+    }>(
+        `
+    SELECT COUNT(*) = $2::integer AS all_items_completed
+    FROM public.task_items AS manifest_item
+    JOIN public.task_item_results AS result
+      ON result.task_id = manifest_item.task_id
+     AND result.item_id = manifest_item.item_id
+     AND result.status = 'completed'
+    WHERE manifest_item.task_id = $1
+      AND manifest_item.item_order < $2::integer
+    `,
+        [input.taskId, checkpoint.completedItems]
+    );
+
+    if (!completedPrefixResult.rows[0]?.all_items_completed) {
+        return 'not_committed';
+    }
+
+    // 所有条件均满足，确认此前已经成功提交
+
+    return 'already_committed';
+}
+
+
 // =====================================================
 // 8. Save Result
 // =====================================================
@@ -441,12 +720,12 @@ async function saveResult(
 // =====================================================
 
 export class PgRuntimeExecutionPersistenceAdapter
-implements RuntimeExecutionPersistence {
+    implements RuntimeExecutionPersistence {
 
     constructor(
         private readonly transactionManager:
             TransactionManager
-    ) {}
+    ) { }
 
 
     // -------------------------------------------------
@@ -527,13 +806,6 @@ implements RuntimeExecutionPersistence {
                             context
                         );
 
-                    if (!leaseValid) {
-
-                        return {
-                            status: 'lease_lost'
-                        };
-                    }
-
 
                     // Step 2：锁定 Checkpoint
 
@@ -544,6 +816,70 @@ implements RuntimeExecutionPersistence {
                         );
 
 
+                    // Checkpoint 不存在时进行区分处理
+
+                    if (!checkpoint) {
+
+                        if (!leaseValid) {
+
+                            return {
+                                status: 'lease_lost'
+                            };
+                        }
+
+                        throw new Error(
+                            `Task Checkpoint 不存在：${context.taskId}`
+                        );
+                    }
+
+
+                    // Step 3：Lease 已经失效时，仍然允许进行只读幂等确认
+
+                    if (!leaseValid) {
+
+                        const replayOutcome =
+                            await resolveCompletedCommitReplay(
+                                db,
+                                checkpoint,
+                                {
+                                    taskId: context.taskId,
+                                    itemId,
+                                    result: resultText,
+                                    expectedCheckpointVersion:
+                                        input.expectedCheckpointVersion,
+                                    completedItems: input.completedItems,
+                                    nextItemId
+                                }
+                            );
+
+
+                        if (
+                            replayOutcome === 'already_committed'
+                        ) {
+
+                            return {
+                                status: 'already_committed'
+                            };
+                        }
+
+
+                        if (
+                            replayOutcome === 'payload_conflict'
+                        ) {
+
+                            throw new TaskItemResultAlreadyCompletedError(
+                                context.taskId,
+                                itemId
+                            );
+                        }
+
+
+                        return {
+                            status: 'lease_lost'
+                        };
+                    }
+
+
                     // Step 3：验证 Checkpoint Version
 
                     if (
@@ -552,6 +888,43 @@ implements RuntimeExecutionPersistence {
                             input.expectedCheckpointVersion
                         )
                     ) {
+
+                        const replayOutcome =
+                            await resolveCompletedCommitReplay(
+                                db,
+                                checkpoint,
+                                {
+                                    taskId: context.taskId,
+                                    itemId,
+                                    result: resultText,
+                                    expectedCheckpointVersion:
+                                        input.expectedCheckpointVersion,
+                                    completedItems: input.completedItems,
+                                    nextItemId
+                                }
+                            );
+
+
+                        if (
+                            replayOutcome === 'already_committed'
+                        ) {
+
+                            return {
+                                status: 'already_committed'
+                            };
+                        }
+
+
+                        if (
+                            replayOutcome === 'payload_conflict'
+                        ) {
+
+                            throw new TaskItemResultAlreadyCompletedError(
+                                context.taskId,
+                                itemId
+                            );
+                        }
+
 
                         return {
                             status: 'checkpoint_conflict'
@@ -793,6 +1166,13 @@ implements RuntimeExecutionPersistence {
                             db,
                             context.taskId
                         );
+
+                    if (!checkpoint) {
+
+                        throw new Error(
+                            `Task Checkpoint 不存在：${context.taskId}`
+                        );
+                    }
 
 
                     // Step 3：验证版本

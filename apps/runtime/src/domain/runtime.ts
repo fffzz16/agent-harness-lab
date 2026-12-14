@@ -152,7 +152,11 @@ export interface RuntimeRecoverySnapshot {
  * 数据持久化操作的结果
  *
  * committed:
- *     成功提交
+ *     当前请求成功完成持久化
+ *
+ * already_committed:
+ *     相同任务项及相同结果已经持久化
+ *     本次请求不再执行写入
  *
  * lease_lost:
  *     当前 Runtime 已经失去执行权
@@ -165,12 +169,14 @@ export type RuntimeCommitResult =
         status: 'committed';
     }
     | {
+        status: 'already_committed';
+    }
+    | {
         status: 'lease_lost';
     }
     | {
         status: 'checkpoint_conflict';
     };
-
 
 // =====================================================
 // 7. Commit Completed Item Input

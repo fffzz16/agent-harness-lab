@@ -902,4 +902,33 @@ describe('RuntimeExecutor Tests', () => {
         expect(h.process).not.toHaveBeenCalled();
     });
 
+    it(
+        'Persistence确认任务项已经提交时应该继续恢复任务',
+        async () => {
+
+            const h = createHarness();
+
+            h.commitCompletedItem.mockResolvedValueOnce({
+                status: 'already_committed'
+            });
+
+
+            const result =
+                await h.executor.execute(INPUT);
+
+
+            expect(result.status).toBe('completed');
+
+            expect(result.completedItems).toBe(1);
+
+            expect(h.process).toHaveBeenCalledTimes(1);
+
+            expect(h.commitCompletedItem).toHaveBeenCalledTimes(1);
+
+            expect(h.recover).toHaveBeenCalledTimes(2);
+
+            expect(h.releaseLease).toHaveBeenCalledTimes(1);
+        }
+    );
+
 });

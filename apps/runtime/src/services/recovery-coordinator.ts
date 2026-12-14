@@ -86,29 +86,32 @@ export interface RecoveryCoordinatorDependencies {
 }
 
 
-
 // =====================================================
 // 2. Prepared Recovery
 // =====================================================
 
 /**
- * 已完成恢复准备的数据。
+ * 已完成恢复准备的数据快照。
  *
- * 注意：
- * 1. Task 和 Checkpoint 是准备阶段读取的原始数据。
- * 2. RecoveryPlan 是根据 Result 计算的恢复计划。
- * 3. items 必须保持 Manifest 原始顺序。
- * 4. 本结构不代表数据库已经完成恢复。
+ * 职责：
+ * 1. 保存准备阶段读取的 Task。
+ * 2. 保存准备阶段读取的 Checkpoint。
+ * 3. 保存根据 Result 生成的 RecoveryPlan。
+ * 4. 保存原始 Manifest。
+ *
+ * 所有数据均为只读契约。
+ *
+ * PreparedRecovery 不代表数据库已经完成恢复。
  */
-export interface PreparedRecovery {
+interface PreparedRecovery {
 
-    readonly task: Task;
+    readonly task: Readonly<Task>;
 
-    readonly checkpoint: TaskCheckpoint;
+    readonly checkpoint: Readonly<TaskCheckpoint>;
 
-    readonly plan: RecoveryPlan;
+    readonly plan: Readonly<RecoveryPlan>;
 
-    readonly items: readonly TaskManifestItem[];
+    readonly items: readonly Readonly<TaskManifestItem>[];
 }
 
 
@@ -130,11 +133,15 @@ export interface RecoveryCoordinatorResult
 // 4. Recovery Coordinator Port
 // =====================================================
 
+/**
+ * RecoveryCoordinator 对外提供的完整恢复接口。
+ *
+ * 只允许调用完整恢复流程。
+ *
+ * 不允许外部单独调用准备阶段，
+ * 避免 PreparedRecovery 脱离原始事务使用。
+ */
 export interface RecoveryCoordinatorPort {
-
-    prepareRecovery(
-        taskId: string
-    ): Promise<PreparedRecovery>;
 
     recover(
         taskId: string
@@ -179,7 +186,7 @@ implements RecoveryCoordinatorPort {
      * 必须在调用方提供的事务中执行，
      * 保证 Task 行锁在后续恢复执行期间仍然有效。
      */
-    async prepareRecovery(
+    private async prepareRecovery(
         taskId: string
     ): Promise<PreparedRecovery> {
 
@@ -417,8 +424,15 @@ implements RecoveryCoordinatorPort {
     /**
      * 完整恢复流程。
      *
-     * prepareRecovery 和 applyRecovery
-     * 必须处于同一个数据库事务中。
+     * 执行顺序：
+     * 1. prepareRecovery
+     * 2. executeRecoveryPlan
+     *
+     * 事务要求：
+     * 两个阶段必须处于同一个数据库事务中。
+     *
+     * 本方法不创建、提交或回滚数据库事务。
+     * 事务由调用方负责。
      */
     async recover(
         taskId: string
@@ -427,12 +441,12 @@ implements RecoveryCoordinatorPort {
         const prepared =
             await this.prepareRecovery(taskId);
 
-        return this.applyRecovery(prepared);
+        return this.executeRecoveryPlan(prepared);
     }
 
 
     // -------------------------------------------------
-    // 5.3 Apply Recovery
+    // 5.3 Execute Recovery Plan
     // -------------------------------------------------
 
     /**
@@ -442,9 +456,17 @@ implements RecoveryCoordinatorPort {
      * 1. 修复 Checkpoint
      * 2. 修复 Task
      *
-     * 不重新读取 Manifest 和 Result。
+     * 不负责：
+     * 1. 重新读取 Manifest
+     * 2. 重新读取 Result
+     * 3. 重新生成 RecoveryPlan
+     * 4. 管理数据库事务
+     *
+     * 必须使用 prepareRecovery 返回的 PreparedRecovery。
+     *
+     * 该方法仅允许 Coordinator 内部调用。
      */
-    private async applyRecovery(
+    private async executeRecoveryPlan(
         prepared: PreparedRecovery
     ): Promise<RecoveryCoordinatorResult> {
 

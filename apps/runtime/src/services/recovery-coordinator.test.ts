@@ -297,47 +297,59 @@ beforeEach(() => {
 describe('RecoveryCoordinator Tests', () => {
 
 
-// -------------------------------------------------
-// 6.0 Prepare Recovery
-// -------------------------------------------------
+    // -------------------------------------------------
+    // 6.0 Recovery No-op
+    // -------------------------------------------------
+    it('Task和Checkpoint已经与RecoveryPlan一致时不应重复更新', async () => {
 
-it('prepareRecovery只生成恢复计划，不修改Task和Checkpoint', async () => {
+    // =============================================
+    // Step 1：准备已经与恢复计划一致的 Task
+    // =============================================
 
-    const prepared =
-        await coordinator.prepareRecovery(TASK_ID);
+    repositoryMocks.findTaskForUpdate.mockResolvedValue(
 
+        makeTask({
 
-    // 1. 验证原始 Task 没有被修改
+            status: 'running',
 
-    expect(prepared.task).toMatchObject({
+            completedItems: 1,
 
-        taskId: TASK_ID,
+            currentItemId: 'doc-002'
 
-        status: 'failed',
-
-        completedItems: 0,
-
-        currentItemId: 'doc-001'
-    });
-
-
-    // 2. 验证原始 Checkpoint 没有被修改
-
-    expect(prepared.checkpoint).toMatchObject({
-
-        taskId: TASK_ID,
-
-        completedItems: 0,
-
-        nextItemId: 'doc-001',
-
-        checkpointVersion: 1
-    });
+        })
+    );
 
 
-    // 3. 验证 RecoveryPlan
+    // =============================================
+    // Step 2：准备已经与恢复计划一致的 Checkpoint
+    // =============================================
 
-    expect(prepared.plan).toEqual({
+    repositoryMocks.findCheckpoint.mockResolvedValue(
+
+        makeCheckpoint({
+
+            completedItems: 1,
+
+            nextItemId: 'doc-002'
+
+        })
+    );
+
+
+    // =============================================
+    // Step 3：执行完整恢复
+    // =============================================
+
+    const result = await coordinator.recover(
+        TASK_ID
+    );
+
+
+    // =============================================
+    // Step 4：验证 RecoveryPlan
+    // =============================================
+
+    expect(result.plan).toEqual({
 
         taskId: TASK_ID,
 
@@ -348,12 +360,49 @@ it('prepareRecovery只生成恢复计划，不修改Task和Checkpoint', async ()
         nextAct: 'retry',
 
         expectedCheckpointVersion: 1
+
     });
 
 
-    // 4. 验证 Manifest 原始顺序
+    // =============================================
+    // Step 5：验证 Task 没有发生不必要的更新
+    // =============================================
 
-    expect(prepared.items).toEqual([
+    expect(result.task).toMatchObject({
+
+        taskId: TASK_ID,
+
+        status: 'running',
+
+        completedItems: 1,
+
+        currentItemId: 'doc-002'
+
+    });
+
+
+    // =============================================
+    // Step 6：验证 Checkpoint 没有发生不必要的更新
+    // =============================================
+
+    expect(result.checkpoint).toMatchObject({
+
+        taskId: TASK_ID,
+
+        completedItems: 1,
+
+        nextItemId: 'doc-002',
+
+        checkpointVersion: 1
+
+    });
+
+
+    // =============================================
+    // Step 7：验证 Manifest
+    // =============================================
+
+    expect(result.items).toEqual([
 
         makeManifestItem('doc-001', 0),
 
@@ -362,18 +411,18 @@ it('prepareRecovery只生成恢复计划，不修改Task和Checkpoint', async ()
     ]);
 
 
-    // 5. 准备阶段不允许修改 Checkpoint
+    // =============================================
+    // Step 8：验证没有重复写入
+    // =============================================
 
     expect(
         repositoryMocks.updateCheckpoint
     ).not.toHaveBeenCalled();
 
-
-    // 6. 准备阶段不允许修改 Task
-
     expect(
         repositoryMocks.updateTask
     ).not.toHaveBeenCalled();
+
 });
 
 
@@ -445,6 +494,70 @@ it('prepareRecovery只生成恢复计划，不修改Task和Checkpoint', async ()
         expect(result.checkpoint.checkpointVersion).toBe(2);
 
         expect(result.task.status).toBe('running');
+
+        // =============================================
+        // 验证 PreparedRecovery 数据只读取一次
+        // =============================================
+
+        // Task 只读取一次
+        expect(
+            repositoryMocks.findTaskForUpdate
+        ).toHaveBeenCalledTimes(1);
+
+        // Manifest 只读取一次
+        expect(
+            repositoryMocks.listManifest
+        ).toHaveBeenCalledTimes(1);
+
+        // Result 只读取一次
+        expect(
+            repositoryMocks.listResults
+        ).toHaveBeenCalledTimes(1);
+
+        // Checkpoint 只读取一次
+        expect(
+            repositoryMocks.findCheckpoint
+        ).toHaveBeenCalledTimes(1);
+
+
+        // =============================================
+        // 验证执行阶段使用准备阶段生成的结果
+        // =============================================
+
+        // 先更新 Checkpoint
+        expect(
+            repositoryMocks.updateCheckpoint
+        ).toHaveBeenCalledTimes(1);
+
+        // 再更新 Task
+        expect(
+            repositoryMocks.updateTask
+        ).toHaveBeenCalledTimes(1);
+
+        // =============================================
+        // 验证执行阶段更新顺序
+        // =============================================
+
+        // Checkpoint 必须更新一次
+        expect(
+            repositoryMocks.updateCheckpoint
+        ).toHaveBeenCalledTimes(1);
+
+        // Task 必须更新一次
+        expect(
+            repositoryMocks.updateTask
+        ).toHaveBeenCalledTimes(1);
+
+
+        // 验证 Checkpoint 更新必须先于 Task 更新
+        expect(
+            repositoryMocks.updateCheckpoint
+                .mock.invocationCallOrder[0]
+        ).toBeLessThan(
+            repositoryMocks.updateTask
+                .mock.invocationCallOrder[0]
+        );
+
     });
 
 

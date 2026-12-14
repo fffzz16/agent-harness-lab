@@ -10,10 +10,10 @@ import type {
 
 export interface RecoveryInput {
 
-    taskId: string;
+    readonly taskId: string;
 
     // 必须保持原始文档顺序
-    itemIds: readonly string[];
+    readonly itemIds: readonly string[];
 }
 
 
@@ -33,19 +33,20 @@ export type RecoveryAction =
 
 export interface RecoveryPlan {
 
-    taskId: string;
+    // 当前任务
+    readonly taskId: string;
 
     // 连续完成的文档数量
-    completedItems: number;
+    readonly completedItems: number;
 
     // 第一个尚未完成的文档
-    nextItemId: string | null;
+    readonly nextItemId: string | null;
 
     // 下一步执行动作
-    nextAct: RecoveryAction;
+    readonly nextAct: RecoveryAction;
 
     // 生成计划时使用的 Checkpoint 版本
-    expectedCheckpointVersion: number;
+    readonly expectedCheckpointVersion: number;
 }
 
 
