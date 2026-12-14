@@ -17,15 +17,19 @@ import {
     type SearchKnowledge
 } from './knowledge-document.js';
 
+import {
+    ModelMessage,
+    createTextModelAdapter
+} from './models/model-adapter.js'
+
+import { runKnowledgeSummary } from './knowledge-skills.js';
+
 // =====================================================
 // 0. 数据契约
 // =====================================================
 
 
-interface ModelMessage {
-    role: 'user' | 'assistant';
-    content: string;
-}
+
 
 // =====================================================
 // 1. 基础配置
@@ -58,7 +62,7 @@ function getTextContent(
 
     const textBlock = content.find(
         item => item.type === 'text' &&
-                typeof item.text === 'string'
+            typeof item.text === 'string'
     );
 
     if (!textBlock || typeof textBlock.text !== 'string') {
@@ -70,28 +74,28 @@ function getTextContent(
 
 
 async function listAllTemplates(client: Client): Promise<ResourceTemplateType[]> {
-  const all: ResourceTemplateType[] = []
-  let cursor: string | undefined
-  do {
-    const ret = await client.listResourceTemplates(cursor ? { cursor } : undefined)
-    all.push(...ret.resourceTemplates)
-    cursor = ret.nextCursor
-  } while (cursor)
-  return all
+    const all: ResourceTemplateType[] = []
+    let cursor: string | undefined
+    do {
+        const ret = await client.listResourceTemplates(cursor ? { cursor } : undefined)
+        all.push(...ret.resourceTemplates)
+        cursor = ret.nextCursor
+    } while (cursor)
+    return all
 }
 
 // =====================================================
 // 模拟 Model Adapter
 // =====================================================
 
-async function callModel(messages: ModelMessage[]): Promise<string> {
-    
-    if(messages.length === 0) {
+async function callMockModel(messages: readonly ModelMessage[]): Promise<string> {
+
+    if (messages.length === 0) {
         throw new Error('Model Messages 不能为空');
     }
 
     const promptText = messages.map(message => message.content).join('\n\n');
-    if(!promptText.trim()) {
+    if (!promptText.trim()) {
         throw new Error('Prompt 内容为空')
     }
 
@@ -102,7 +106,7 @@ async function callModel(messages: ModelMessage[]): Promise<string> {
         /文档内容：([\s\S]*?)总结要求：/
     );
     const documentContent = contentMatch?.[1]?.trim();
-    if(!documentContent){
+    if (!documentContent) {
         throw new Error('Model Adapter 未获取到文档内容');
     }
 
@@ -154,25 +158,27 @@ async function main(): Promise<void> {
         version: '0.1.0'
     });
 
+    const model = createTextModelAdapter(callMockModel);
+
     const callSearchTool = createKnowledgeSearchCaller(
         randomUUID(),
         request => searchClient.callTool(request)
     );
 
     const searchKnowledge: SearchKnowledge = async query => {
-    const response = await callSearchTool({
-        name: 'search_file',
-        arguments: { path: query.path, name: query.name }
-    });
+        const response = await callSearchTool({
+            name: 'search_file',
+            arguments: { path: query.path, name: query.name }
+        });
 
-    if (response.isError) {
-        throw new Error(getTextContent(response.content));
-    }
+        if (response.isError) {
+            throw new Error(getTextContent(response.content));
+        }
 
-    return JSON.parse(
-        getTextContent(response.content)
-    ) as KnowledgeSearchResult;
-};
+        return JSON.parse(
+            getTextContent(response.content)
+        ) as KnowledgeSearchResult;
+    };
 
     const resourceClient = new Client({
         name: 'resource-client',
@@ -217,7 +223,7 @@ async function main(): Promise<void> {
     let ResourceConnectAttempted = false;
     let PromptConnectAttempted = false;
 
-    
+
     try {
         try {
             SearchConnectAttempted = true;
@@ -227,7 +233,7 @@ async function main(): Promise<void> {
 
             const { tools } = await searchClient.listTools();
             console.log('Search Server Tools:');
-            for(const tool of tools) {
+            for (const tool of tools) {
                 console.log(tool.name, tool.description);
             }
 
@@ -235,7 +241,7 @@ async function main(): Promise<void> {
                 throw new Error('Search Server 未提供 search_file');
             }
 
-        } catch(error) {
+        } catch (error) {
             console.error('❌ Search Server 连接失败:',
                 getErrorMessage(error)
             );
@@ -254,7 +260,7 @@ async function main(): Promise<void> {
             } else {
                 const templates = await listAllTemplates(resourceClient)
                 console.log('Server Resource Templates:')
-                for(const t of templates) {
+                for (const t of templates) {
                     console.log(t.name, t.uriTemplate, t.description ?? '')
                 }
                 if (!templates.some(
@@ -264,8 +270,8 @@ async function main(): Promise<void> {
                 )) {
                     throw new Error('未发现目标 Resource Template');
                 }
-            }            
-        } catch(error) {
+            }
+        } catch (error) {
             console.error('❌ Resource Server 连接失败:',
                 getErrorMessage(error)
             );
@@ -285,7 +291,7 @@ async function main(): Promise<void> {
 
             const { prompts } = await promptClient.listPrompts()
             console.log('Prompts Server promt:');
-            for(const prompt of prompts) {
+            for (const prompt of prompts) {
                 console.log(prompt.name, prompt.description)
             }
 
@@ -294,118 +300,83 @@ async function main(): Promise<void> {
             )) {
                 throw new Error('未发现 summarize_document');
             }
-        } catch(error) {
+        } catch (error) {
             console.error('❌ Prompt Server 连接失败:',
                 getErrorMessage(error)
             );
         }
 
-        // -------------------------------------------------
-        // 阶段一：Search
-        // -------------------------------------------------
+        const modelRet = await runKnowledgeSummary(
+            { path: '.', name: 'architecture.md' },
+            {
+                async loadDocument(query) {
+                    if (!isSearchConnected) {
+                        throw new Error('Search Server 不可用');
+                    }
 
-        if (!isSearchConnected) {
-            throw new Error('Search Server 不可用');
-        }
+                    const documentId = await findKnowledgeDocument(searchKnowledge, query);
+                    console.log('找到文档:', documentId);
 
-        const searchRet = await callSearchTool({
-            name: 'search_file',
-            arguments: {
-                path: '.',
-                name: 'architecture.md'
-            }
-        });
+                    if (!isResourceConnected) {
+                        throw new Error('Resource Server 不可用');
+                    }
 
+                    const uri = `kb://documents/${encodeURIComponent(documentId)}`;
+                    const readRet = await resourceClient.readResource({ uri });
 
-        if (searchRet.isError) {
-            throw new Error(
-                getTextContent(searchRet.content)
-            );
-        }
+                    const textParts: string[] = [];
+                    for (const item of readRet.contents) {
+                        if ('text' in item && typeof item.text === 'string') {
+                            textParts.push(item.text);
+                        }
+                    }
 
-        const documentId = await findKnowledgeDocument(searchKnowledge, {
-            path: '.',
-            name: 'architecture.md'
-        });
-        console.log('找到文档:', documentId);
+                    const documentContent = textParts.join('\n').trim();
+                    if (!documentContent) {
+                        throw new Error('Resource 没有返回有效文档内容');
+                    }
 
-        if (!isResourceConnected) {
-            throw new Error('Resource Server 不可用');
-        }
+                    console.log('Document Content Loaded');
+                    console.log('Content Length:', documentContent.length);
+                    return { documentId, documentContent };
+                },
 
-        // 根据 documentId 构造 URI
-        const uri = `kb://documents/${encodeURIComponent(documentId)}`;
-        // 读取 Resource
-        const readRet = await resourceClient.readResource({
-            uri
-        });
+                async summarizeDocument(document) {
+                    if (!isPromptConnected) {
+                        throw new Error('Prompt Server 不可用');
+                    }
 
-        const textParts: string[] = [];
+                    const promptRet = await promptClient.getPrompt({
+                        name: 'summarize_document',
+                        arguments: {
+                            documentId: document.documentId,
+                            documentContent: document.documentContent
+                        }
+                    });
 
-        for (const item of readRet.contents) {
+                    if (promptRet.messages.length === 0) {
+                        throw new Error('Prompt Server 返回了空 Messages');
+                    }
 
-            if (
-                'text' in item &&
-                typeof item.text === 'string'
-            ) {
-                textParts.push(item.text);
-            }
-        }
+                    console.log('Prompt Messages:', promptRet.messages);
 
-        const documentContent = textParts.join('\n').trim();
+                    const modelMessages: ModelMessage[] = promptRet.messages.map(message => {
+                        if (message.content.type !== 'text') {
+                            throw new Error('目前只支持文本 Prompt');
+                        }
 
-        if (!documentContent) {
-            throw new Error('Resource 没有返回有效文档内容');
-        }
+                        return {
+                            role: message.role,
+                            content: message.content.text
+                        };
+                    });
 
-        console.log('Document Content Loaded');
-        console.log('Content Length:', documentContent.length);
-
-        // -------------------------------------------------
-        // 阶段三：Prompt
-        // -------------------------------------------------
-
-        if (!isPromptConnected) {
-            throw new Error('Prompt Server 不可用');
-        }
-
-        const promptRet = await promptClient.getPrompt({
-            name: 'summarize_document',
-            arguments: {
-                documentId: documentId,
-                documentContent: documentContent
-            }
-        });
-
-        if (promptRet.messages.length === 0) {
-            throw new Error('Prompt Server 返回了空 Messages');
-        }
-
-        console.log('Prompt Messages:', promptRet.messages);
-
-        // -------------------------------------------------
-        // 阶段四：转换 MCP Prompt 消息
-        // -------------------------------------------------
-        const modelMessages: ModelMessage[] =
-            promptRet.messages.map(message => {
-
-                if (message.content.type !== 'text') {
-                    throw new Error('目前只支持文本 Prompt');
+                    console.log('Model Messages:', modelMessages.length);
+                    const { text } = await model.generate(modelMessages);
+                    return text;
                 }
-
-                return {
-                    role: message.role,
-                    content: message.content.text
-                };
-            });
-
-        console.log('Model Messages:', modelMessages.length);
-
-        // -------------------------------------------------
-        // 阶段五：调用大模型
-        // -------------------------------------------------
-
-        const modelRet = await callModel(modelMessages);
+            }
+        );
 
         console.log('LLM Result:');
         console.log(modelRet);
