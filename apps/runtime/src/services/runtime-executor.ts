@@ -55,6 +55,9 @@ import type {
     TaskItemProcessor
 } from './task-item-processor.js';
 
+import type { RuntimeLogEvent, RuntimeLogger } from './runtime-logger.js';
+
+import { randomUUID } from 'node:crypto';
 
 // =====================================================
 // 1. Runtime Executor Dependencies
@@ -90,6 +93,9 @@ export interface RuntimeExecutorDependencies {
 
     // 时间提供器，便于测试
     now?: () => Date;
+
+    // 可选的日志写入函数
+    logger?: RuntimeLogger;
 }
 
 
@@ -407,6 +413,13 @@ export class RuntimeExecutor {
             (() => new Date());
     }
 
+    private writeLog(createEvent: () => RuntimeLogEvent): void {
+        try {
+            this.dependencies.logger?.(createEvent());
+        } catch {
+            // 日志生成或写入失败时，继续执行 Runtime 的业务流程。
+        }
+    }
 
     // -------------------------------------------------
     // 4.1 Execute Task
@@ -443,18 +456,24 @@ export class RuntimeExecutor {
             );
         }
 
-
-
-
-
         // =============================================
         // Step 3：初始化执行状态
         // =============================================
+        const executionId = randomUUID();
 
         const startedAt =
             this.now().toISOString();
 
         this.activeTasks.add(taskId);
+
+        this.writeLog(() =>({
+            event: 'runtime.execution.started',
+            level: 'info',
+            timestamp: startedAt,
+            taskId,
+            leaseOwner,
+            executionId,
+        }));
 
         let lease: TaskLease | null = null;
 
@@ -476,11 +495,40 @@ export class RuntimeExecutor {
 
         let phase: RuntimeExecutionPhase =
             'acquiring_lease';
-
+        let failurePhase: RuntimeExecutionPhase | null = null;
 
         const abortController =
             new AbortController();
 
+        const logPhase = (
+            phase: RuntimeExecutionPhase | 'cleaning_up',
+            itemId: string | null
+        ): void => {
+            this.writeLog(() => ({
+                event: 'runtime.execution.phase_changed',
+                level: 'info',
+                timestamp: this.now().toISOString(),
+                taskId,
+                leaseOwner,
+                executionId,
+                phase,
+                itemId
+            }));
+        };
+
+        const logCleanupFailure = (
+            operation: 'stop_heartbeat' | 'release_lease'
+        ): void => {
+            this.writeLog(() => ({
+                event: 'runtime.execution.cleanup_failed',
+                level: 'warn',
+                timestamp: this.now().toISOString(),
+                taskId,
+                leaseOwner,
+                executionId,
+                operation
+            }));
+        };
 
         const setPhase = (
             nextPhase: RuntimeExecutionPhase,
@@ -488,7 +536,7 @@ export class RuntimeExecutor {
         ): void => {
 
             phase = nextPhase;
-
+            logPhase(nextPhase, itemId);
             notifyPhaseChanged(
                 callbacks.onPhaseChanged,
                 phase,
@@ -962,7 +1010,7 @@ export class RuntimeExecutor {
                             else {
 
                                 finalStatus = 'failed';
-
+                                failurePhase = 'processing';
                                 errorMessage =
                                     getErrorMessage(processingError);
                             }
@@ -1190,6 +1238,24 @@ export class RuntimeExecutor {
             }
         } finally {
 
+            const status = finalStatus;
+
+            if (status !== 'completed') {
+                this.writeLog(() => ({
+                    event: 'runtime.execution.interrupted',
+                    level: status === 'failed' ? 'error' : 'warn',
+                    timestamp: this.now().toISOString(),
+                    taskId,
+                    leaseOwner,
+                    executionId,
+                    status,
+                    phase: failurePhase ?? phase,
+                    itemId: currentItemId
+                }));
+            }
+
+            logPhase('cleaning_up', currentItemId);
+
             if (timeoutTimer !== null) {
                 clearTimeout(timeoutTimer);
             }
@@ -1213,6 +1279,7 @@ export class RuntimeExecutor {
 
                     cleanupError =
                         `Heartbeat 停止失败：${getErrorMessage(error)}`;
+                    logCleanupFailure('stop_heartbeat');
                 }
             }
 
@@ -1244,6 +1311,7 @@ export class RuntimeExecutor {
 
                         cleanupError =
                             'Lease 未能正常释放，可能已经过期或被其他 Runtime 接管';
+                        logCleanupFailure('release_lease');
                     }
 
 
@@ -1251,6 +1319,7 @@ export class RuntimeExecutor {
 
                     cleanupError =
                         `Lease 释放失败：${getErrorMessage(error)}`;
+                    logCleanupFailure('release_lease');
                 }
             }
 
@@ -1262,6 +1331,21 @@ export class RuntimeExecutor {
             this.activeTasks.delete(taskId);
         }
 
+        const finishedAt = this.now().toISOString();
+
+        this.writeLog(() =>({
+            event: 'runtime.execution.finished',
+            level: finalStatus === 'completed' && cleanupError === null
+                ? 'info'
+                : 'warn',
+            timestamp: finishedAt,
+            taskId,
+            leaseOwner,
+            executionId,
+            status: finalStatus,
+            completedItems,
+            cleanupFailed: cleanupError !== null
+        }));
 
         // =============================================
         // Step 12：返回最终执行结果

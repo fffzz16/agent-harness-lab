@@ -35,6 +35,11 @@ import type {
     TaskItemProcessor,
 } from './task-item-processor.js';
 
+import type { RuntimeLogEvent, RuntimeLogger } from './runtime-logger.js';
+
+import { createRuntimeMetrics } from './runtime-metrics.js';
+
+import { formatRuntimeTimeline } from './runtime-timeline.js';
 
 // =====================================================
 // 1. Test Constants
@@ -146,6 +151,7 @@ function createHarness(
     ],
 
     lease: TaskLease | null = LEASE,
+    logger?: RuntimeLogger
 ) {
 
     let heartbeatState = makeHeartbeatState();
@@ -238,6 +244,8 @@ function createHarness(
         },
 
         now: () => new Date('2026-12-03T00:00:00.000Z'),
+
+        logger,
     };
 
     const executor = new RuntimeExecutor(dependencies);
@@ -456,7 +464,8 @@ describe('RuntimeExecutor Tests', () => {
 
     it('Processor 失败时应该提交失败结果', async () => {
 
-        const h = createHarness();
+        const logger = vi.fn<RuntimeLogger>();
+        const h = createHarness(undefined, undefined, logger);
 
         h.process.mockRejectedValueOnce(
             new Error('Processor execution failed'),
@@ -479,6 +488,14 @@ describe('RuntimeExecutor Tests', () => {
         );
 
         expect(h.commitCompletedItem).not.toHaveBeenCalled();
+
+        expect(logger).toHaveBeenCalledWith(expect.objectContaining({
+            event: 'runtime.execution.interrupted',
+            level: 'error',
+            status: 'failed',
+            phase: 'processing',
+            itemId: 'item-1'
+        }));
     });
 
 
@@ -512,7 +529,8 @@ describe('RuntimeExecutor Tests', () => {
 
     it('失败结果提交时发生 Checkpoint 冲突应该返回 failed', async () => {
 
-        const h = createHarness();
+        const logger = vi.fn<RuntimeLogger>();
+const h = createHarness(undefined, undefined, logger);
 
         h.process.mockRejectedValueOnce(
             new Error('Processor failed'),
@@ -752,7 +770,8 @@ describe('RuntimeExecutor Tests', () => {
 
     it('Lease 释放异常时应该记录 cleanupError', async () => {
 
-        const h = createHarness();
+        const logger = vi.fn<RuntimeLogger>();
+        const h = createHarness(undefined, undefined, logger);
 
         h.releaseLease.mockRejectedValueOnce(
             new Error('Lease release failed'),
@@ -767,6 +786,14 @@ describe('RuntimeExecutor Tests', () => {
         expect(h.heartbeatHandle.stop).toHaveBeenCalledTimes(1);
 
         expect(h.releaseLease).toHaveBeenCalledTimes(1);
+
+        expect(logger).toHaveBeenCalledWith(expect.objectContaining({
+            event: 'runtime.execution.cleanup_failed',
+            operation: 'release_lease'
+        }));
+        expect(logger).not.toHaveBeenCalledWith(expect.objectContaining({
+            event: 'runtime.execution.interrupted'
+        }));
     });
 
     // -------------------------------------------------
@@ -839,7 +866,8 @@ describe('RuntimeExecutor Tests', () => {
 
     it('Runtime 超时后应该停止提交任务结果', async () => {
 
-        const h = createHarness();
+        const logger = vi.fn<RuntimeLogger>();
+        const h = createHarness(undefined, undefined, logger);
 
         h.process.mockImplementationOnce(
             async ({ signal }) => {
@@ -871,6 +899,11 @@ describe('RuntimeExecutor Tests', () => {
         expect(h.commitFailedItem).not.toHaveBeenCalled();
 
         expect(h.releaseLease).toHaveBeenCalledTimes(1);
+        expect(logger).toHaveBeenCalledWith(expect.objectContaining({
+            event: 'runtime.execution.interrupted',
+            level: 'warn',
+            status: 'timed_out'
+        }));
     });
 
 
@@ -880,7 +913,8 @@ describe('RuntimeExecutor Tests', () => {
 
     it('已经取消的任务不应该获取 Lease', async () => {
 
-        const h = createHarness();
+        const logger = vi.fn<RuntimeLogger>();
+        const h = createHarness(undefined, undefined, logger);
 
         const controller = new AbortController();
 
@@ -900,6 +934,12 @@ describe('RuntimeExecutor Tests', () => {
         expect(h.startHeartbeat).not.toHaveBeenCalled();
 
         expect(h.process).not.toHaveBeenCalled();
+
+        expect(logger).toHaveBeenCalledWith(expect.objectContaining({
+            event: 'runtime.execution.interrupted',
+            level: 'warn',
+            status: 'cancelled'
+        }));
     });
 
     it(
@@ -930,5 +970,155 @@ describe('RuntimeExecutor Tests', () => {
             expect(h.releaseLease).toHaveBeenCalledTimes(1);
         }
     );
+
+    it.each([
+        { lease: LEASE, status: 'completed', level: 'info' },
+        { lease: null, status: 'lease_unavailable', level: 'warn' }
+    ] as const)('记录执行开始和结束（$status）', async ({ lease, status, level }) => {
+        const logger = vi.fn<RuntimeLogger>();
+        const h = createHarness(
+            [makeSnapshot(0, ['A']), makeSnapshot(1, ['A'])],
+            lease,
+            logger
+        );
+
+
+        const result = await h.executor.execute(INPUT);
+        expect(result.status).toBe(status);
+
+        const calls = logger.mock.calls;
+        expect(calls.length).toBeGreaterThan(2);
+
+        const firstEvent = calls[0][0];
+        const lastEvent = calls[calls.length - 1][0];
+
+        expect(firstEvent).toEqual({
+            event: 'runtime.execution.started',
+            level: 'info',
+            timestamp: result.startedAt,
+            taskId: result.taskId,
+            leaseOwner: result.leaseOwner,
+            executionId: expect.any(String)
+        });
+
+        expect(lastEvent).toEqual({
+            event: 'runtime.execution.finished',
+            level,
+            timestamp: result.finishedAt,
+            taskId: result.taskId,
+            leaseOwner: result.leaseOwner,
+            executionId: firstEvent.executionId,
+            status,
+            completedItems: result.completedItems,
+            cleanupFailed: false
+        });
+    });
+
+    it('日志写入失败时仍完成任务并释放 Lease', async () => {
+        const logger = vi.fn<RuntimeLogger>(() => {
+            throw new Error('log sink unavailable');
+        });
+        const h = createHarness(
+            [makeSnapshot(0, ['A']), makeSnapshot(1, ['A'])],
+            LEASE,
+            logger
+        );
+
+        const result = await h.executor.execute(INPUT);
+
+        expect(result.status).toBe('completed');
+        expect(result.completedItems).toBe(1);
+        expect(h.releaseLease).toHaveBeenCalledTimes(1);
+        expect(logger).toHaveBeenCalled();
+    });
+
+    it('按执行 ID 串起阶段，并区分同一任务的两次执行', async () => {
+        const logger = vi.fn<RuntimeLogger>();
+
+        const run = async () => {
+            logger.mockClear();
+            const h = createHarness(
+                [makeSnapshot(0, ['A']), makeSnapshot(1, ['A'])],
+                LEASE,
+                logger
+            );
+
+            const result = await h.executor.execute(INPUT);
+            expect(result.status).toBe('completed');
+            return logger.mock.calls.map(([event]) => event);
+        };
+
+        const first = await run();
+        const second = await run();
+
+        expect(first[0].executionId).not.toBe(second[0].executionId);
+
+        for (const events of [first, second]) {
+            const executionId = events[0].executionId;
+            expect(events.every(event => event.executionId === executionId)).toBe(true);
+
+            const phases = events.flatMap(event =>
+                event.event === 'runtime.execution.phase_changed' ? [event.phase] : []
+            );
+
+            expect(phases.slice(0, 3)).toEqual([
+                'acquiring_lease', 'recovering', 'processing'
+            ]);
+            expect(phases.filter(phase => phase !== 'recovering')).toEqual([
+                'acquiring_lease', 'processing', 'committing', 'cleaning_up'
+            ]);
+            expect(events[events.length - 1].event).toBe('runtime.execution.finished');
+        }
+    });
+
+    it('Runtime 执行结束后可以查询指标', async () => {
+        const metrics = createRuntimeMetrics();
+        const h = createHarness(undefined, undefined, metrics.record);
+
+        const result = await h.executor.execute(INPUT);
+
+        expect(result.status).toBe('completed');
+        expect(metrics.snapshot()).toMatchObject({
+            finishedCount: 1,
+            byStatus: { completed: 1 },
+            successRate: 1
+        });
+    });
+
+    it('将成功执行的真实事件渲染为一条时间线', async () => {
+        const events: RuntimeLogEvent[] = [];
+        const h = createHarness(undefined, undefined, event => {
+            events.push(event);
+        });
+
+        await h.executor.execute(INPUT);
+
+        const timeline = formatRuntimeTimeline(events, events[0].executionId);
+
+        expect(timeline).toContain('任务 task-1');
+        expect(timeline).toMatch(
+            /started[\s\S]*acquiring_lease[\s\S]*processing \[item-1\][\s\S]*committing[\s\S]*cleaning_up/
+        );
+        expect(timeline).toContain('finished: completed · 已完成 1 项');
+    });
+
+    it('将任务中断和清理失败显示为独立的时间线事件', async () => {
+        const events: RuntimeLogEvent[] = [];
+        const h = createHarness(undefined, undefined, event => {
+            events.push(event);
+        });
+
+        h.process.mockRejectedValueOnce(new Error('Processor failed'));
+        h.releaseLease.mockRejectedValueOnce(new Error('Lease release failed'));
+
+        await h.executor.execute(INPUT);
+
+        const executionId = events[0].executionId;
+        const timeline = formatRuntimeTimeline(events, executionId);
+
+        expect(timeline).toMatch(
+            /interrupted: failed \(processing\)[\s\S]*cleaning_up[\s\S]*cleanup_failed: release_lease[\s\S]*finished: failed/
+        );
+    });
 
 });
