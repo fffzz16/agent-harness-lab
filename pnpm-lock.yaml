@@ -67,9 +67,16 @@ importers:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
+      '@agent-harness/permission':
+        specifier: workspace:*
+        version: link:../../packages/permission
       '@types/pg':
         specifier: ^8.23.1
         version: 8.23.1
+
+  packages/contracts: {}
+
+  packages/permission: {}
 
 packages:
 

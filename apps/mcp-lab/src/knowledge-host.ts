@@ -3,22 +3,24 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as z from 'zod/v4';
 
 import type {
     ResourceTemplateType,
 } from '@modelcontextprotocol/client';
 
+import { randomUUID } from 'node:crypto';
+import { createKnowledgeSearchCaller } from './knowledge-search-caller.js';
+
+import {
+    findKnowledgeDocument,
+    type KnowledgeSearchResult,
+    type SearchKnowledge
+} from './knowledge-document.js';
+
 // =====================================================
 // 0. 数据契约
 // =====================================================
-const SearchResultSchema = z.object({
-    found: z.boolean(),
-    documentId: z.string(),
-    path: z.string()
-});
 
-type SearchResult = z.infer<typeof SearchResultSchema>;
 
 interface ModelMessage {
     role: 'user' | 'assistant';
@@ -151,6 +153,26 @@ async function main(): Promise<void> {
         name: 'search-client',
         version: '0.1.0'
     });
+
+    const callSearchTool = createKnowledgeSearchCaller(
+        randomUUID(),
+        request => searchClient.callTool(request)
+    );
+
+    const searchKnowledge: SearchKnowledge = async query => {
+    const response = await callSearchTool({
+        name: 'search_file',
+        arguments: { path: query.path, name: query.name }
+    });
+
+    if (response.isError) {
+        throw new Error(getTextContent(response.content));
+    }
+
+    return JSON.parse(
+        getTextContent(response.content)
+    ) as KnowledgeSearchResult;
+};
 
     const resourceClient = new Client({
         name: 'resource-client',
@@ -286,7 +308,7 @@ async function main(): Promise<void> {
             throw new Error('Search Server 不可用');
         }
 
-        const searchRet = await searchClient.callTool({
+        const searchRet = await callSearchTool({
             name: 'search_file',
             arguments: {
                 path: '.',
@@ -301,20 +323,10 @@ async function main(): Promise<void> {
             );
         }
 
-        // 解析 Search 返回的数据
-        const searchData = JSON.parse(
-            getTextContent(searchRet.content)
-        ) as SearchResult;
-
-        if (!searchData.found) {
-            throw new Error('未找到目标文档');
-        }
-
-        if (!/^[A-Za-z0-9_-]+$/.test(searchData.documentId)) {
-            throw new Error('Search 返回了非法 documentId');
-        }
-
-        const documentId = searchData.documentId;
+        const documentId = await findKnowledgeDocument(searchKnowledge, {
+            path: '.',
+            name: 'architecture.md'
+        });
         console.log('找到文档:', documentId);
 
         if (!isResourceConnected) {
